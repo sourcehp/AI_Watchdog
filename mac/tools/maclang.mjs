@@ -1,5 +1,5 @@
-// Windows용 언어 파일(tools/win-lang)을 맥용(Resources/lang)으로 바꿈.
-// 사용: node tools/maclang.mjs   (새 언어는 win-lang 에 넣고 다시 실행하거나, 맥용 형식으로 바로 Resources/lang 에 넣어도 됨)
+// Windows용 언어 파일(../windows/lang)을 맥용(Resources/lang)으로 바꿈.
+// 사용: node tools/maclang.mjs   (새 언어는 windows/lang 에 넣고 다시 실행하거나, 맥용 형식으로 바로 Resources/lang 에 넣어도 됨)
 import fs from 'node:fs';
 const src = new URL('../../windows/lang/', import.meta.url);
 const out = new URL('../Resources/lang/', import.meta.url);

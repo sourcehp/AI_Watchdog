@@ -193,6 +193,8 @@ If you see neither a window nor an icon, press Yes to close the old one and star
     'agent.running' = 'Running'
     'agent.working' = 'Working {0:0.#}%'
     'agent.mem' = 'Using {0:0.0} GB of memory'
+    'agent.ai' = 'AI working'
+    'agent.aiN' = 'AI working ({0})'
     'mode.alive' = 'While open'
     'mode.cpu' = 'By usage'
     'mode.tip' = 'By usage: counts as working only while it uses CPU or GPU.
@@ -359,15 +361,263 @@ public static uint IdleMillis() {
 }
 '@
 
+# 프로세스 목록·AI 대화 기록·창 열기 신호 (매초 PowerShell 로 전부 훑지 않게 C# 으로)
+Add-Type -AssemblyName System.Web.Extensions
+Add-Type -ReferencedAssemblies @(
+    [System.Web.Script.Serialization.JavaScriptSerializer].Assembly.Location,
+    [System.Windows.Threading.Dispatcher].Assembly.Location,
+    [System.Collections.Generic.HashSet[int]].Assembly.Location) -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+namespace AIWatchdog {
+
+// 감시 대상 프로그램 하나의 측정값
+public class TargetInfo {
+    public bool Running;
+    public double OwnCpu, DescCpu, ShellCpu, Mem;   // CPU 는 누적 초
+    public int[] DescIds = new int[0], OwnIds = new int[0];
+}
+
+// 프로세스 목록: Toolhelp 스냅숏 한 번(이름·부모만, 가벼움)으로 훑고,
+// CPU·메모리는 감시 대상과 그 하위 프로세스에만 읽음. (예전: Get-Process 전체 + WMI Win32_Process)
+public static class Procs {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PROCESSENTRY32W {
+        public uint dwSize, cntUsage, th32ProcessID; public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID, cntThreads, th32ParentProcessID; public int pcPriClassBase; public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PMC {
+        public uint cb, PageFaultCount;
+        public UIntPtr PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+            QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr h, ref PROCESSENTRY32W e);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr h, ref PROCESSENTRY32W e);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long c, out long e, out long k, out long u);
+    [DllImport("kernel32.dll", EntryPoint = "K32GetProcessMemoryInfo")] static extern bool GetProcessMemoryInfo(IntPtr h, out PMC c, uint cb);
+
+    static Dictionary<int, int> parent = new Dictionary<int, int>();
+    static Dictionary<int, string> name = new Dictionary<int, string>();
+    static Dictionary<int, List<int>> kids = new Dictionary<int, List<int>>();
+    static Dictionary<int, double[]> usage = new Dictionary<int, double[]>();
+
+    public static int Count { get { return name.Count; } }
+
+    public static void Take() {
+        parent.Clear(); name.Clear(); kids.Clear(); usage.Clear();
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);   // TH32CS_SNAPPROCESS
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return;
+        try {
+            PROCESSENTRY32W e = new PROCESSENTRY32W();
+            e.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (!Process32FirstW(snap, ref e)) return;
+            do {
+                int pid = (int)e.th32ProcessID, pp = (int)e.th32ParentProcessID;
+                if (pid == 0) continue;
+                string n = (e.szExeFile ?? "").ToLowerInvariant();
+                if (n.EndsWith(".exe")) n = n.Substring(0, n.Length - 4);
+                name[pid] = n; parent[pid] = pp;
+                List<int> l; if (!kids.TryGetValue(pp, out l)) { l = new List<int>(); kids[pp] = l; } l.Add(pid);
+            } while (Process32NextW(snap, ref e));
+        } finally { CloseHandle(snap); }
+    }
+
+    public static bool Any(string[] names) {
+        foreach (string n in name.Values) if (Array.IndexOf(names, n) >= 0) return true;
+        return false;
+    }
+
+    // [CPU 누적 초, 작업 집합 바이트]. 열 수 없는 프로세스(관리자 권한 등)는 0
+    static double[] Usage(int pid) {
+        double[] u;
+        if (usage.TryGetValue(pid, out u)) return u;
+        u = new double[] { 0, 0 };
+        IntPtr h = OpenProcess(0x1000 | 0x0010, false, (uint)pid);          // QUERY_LIMITED_INFORMATION | VM_READ
+        if (h == IntPtr.Zero) h = OpenProcess(0x1000, false, (uint)pid);
+        if (h != IntPtr.Zero) {
+            try {
+                long c, x, k, us;
+                if (GetProcessTimes(h, out c, out x, out k, out us)) u[0] = (k + us) / 1e7;
+                PMC m;
+                if (GetProcessMemoryInfo(h, out m, (uint)Marshal.SizeOf(typeof(PMC)))) u[1] = (double)m.WorkingSetSize.ToUInt64();
+            } finally { CloseHandle(h); }
+        }
+        usage[pid] = u;
+        return u;
+    }
+
+    // own = 이 대상의 이름들, helpers = 하위로 세지 않을 보조 프로세스, shells = 셸 (그 아래 명령은 "AI 가 실행한 명령")
+    public static TargetInfo Target(string[] own, string[] helpers, string[] shells) {
+        TargetInfo t = new TargetInfo();
+        List<int> queue = new List<int>();
+        HashSet<int> seen = new HashSet<int>(), underShell = new HashSet<int>();
+        foreach (KeyValuePair<int, string> kv in name) if (Array.IndexOf(own, kv.Value) >= 0) { queue.Add(kv.Key); seen.Add(kv.Key); }
+        t.Running = queue.Count > 0;
+        t.OwnIds = queue.ToArray();
+        foreach (int pid in queue) { double[] u = Usage(pid); t.OwnCpu += u[0]; t.Mem += u[1]; }
+        List<int> desc = new List<int>();
+        for (int i = 0; i < queue.Count; i++) {
+            int p = queue[i];
+            List<int> ch;
+            if (!kids.TryGetValue(p, out ch)) continue;
+            bool parentShell = underShell.Contains(p) || Array.IndexOf(shells, name[p]) >= 0;
+            foreach (int c in ch) {
+                if (!seen.Add(c)) continue;
+                queue.Add(c);
+                if (parentShell) underShell.Add(c);
+                string n = name[c];
+                if (Array.IndexOf(own, n) >= 0 || Array.IndexOf(helpers, n) >= 0) continue;
+                desc.Add(c);
+                double[] u = Usage(c);
+                t.DescCpu += u[0]; t.Mem += u[1];
+                if (underShell.Contains(c)) t.ShellCpu += u[0];
+            }
+        }
+        t.DescIds = desc.ToArray();
+        return t;
+    }
+}
+
+// AI 대화 기록 감시 (맥판 AILogs.swift 와 같은 동작):
+// Claude Code(%USERPROFILE%\.claude\projects)·Codex(%USERPROFILE%\.codex\sessions)의 *.jsonl 이 바뀌면
+// 파일 끝에서 "시각(timestamp)이 찍힌 마지막 줄"을 요약해 둠. 파일이 바뀔 때만 읽음 (FileSystemWatcher).
+public class LogEntry { public double T; public string Type = "", Sub = "", Stop = ""; public bool Tool; }
+
+public static class AiLogs {
+    static readonly object gate = new object();
+    static Dictionary<string, string[]> roots = new Dictionary<string, string[]>();
+    static Dictionary<string, Dictionary<string, LogEntry>> entries = new Dictionary<string, Dictionary<string, LogEntry>>();
+    static HashSet<string> dirty = new HashSet<string>();
+    static List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
+    const double Keep = 40 * 60;
+
+    public static void Start() {
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        List<string> claude = new List<string> { Path.Combine(home, ".claude", "projects") };
+        string env = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+        if (!string.IsNullOrEmpty(env)) claude.Add(Path.Combine(env, "projects"));
+        Add("claude", claude.ToArray());
+        Add("codex", new string[] { Path.Combine(home, ".codex", "sessions") });
+    }
+
+    static void Add(string key, string[] dirs) {
+        List<string> found = new List<string>();
+        foreach (string d in dirs) if (Directory.Exists(d)) found.Add(d);
+        if (found.Count == 0) return;
+        roots[key] = found.ToArray();
+        entries[key] = new Dictionary<string, LogEntry>();
+        DateTime cutoff = DateTime.UtcNow.AddSeconds(-Keep);
+        foreach (string d in found) {
+            try {
+                foreach (string f in Directory.EnumerateFiles(d, "*.jsonl", SearchOption.AllDirectories))
+                    if (File.GetLastWriteTimeUtc(f) > cutoff) lock (gate) dirty.Add(f);
+            } catch { }
+            FileSystemWatcher w = new FileSystemWatcher(d, "*.jsonl");
+            w.IncludeSubdirectories = true;
+            w.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size;
+            w.Changed += (s, e) => { lock (gate) dirty.Add(e.FullPath); };
+            w.Created += (s, e) => { lock (gate) dirty.Add(e.FullPath); };
+            w.InternalBufferSize = 64 * 1024;
+            w.EnableRaisingEvents = true;
+            watchers.Add(w);
+        }
+    }
+
+    public static bool Has(string key) { return entries.ContainsKey(key); }
+
+    // 바뀐 파일만 읽고, 최근 40분 안의 줄 요약을 돌려줌
+    public static LogEntry[] Snapshot(string key) {
+        string[] todo;
+        lock (gate) { todo = new string[dirty.Count]; dirty.CopyTo(todo); dirty.Clear(); }
+        foreach (string f in todo) {
+            foreach (KeyValuePair<string, string[]> r in roots) {
+                foreach (string d in r.Value) {
+                    if (f.StartsWith(d, StringComparison.OrdinalIgnoreCase)) {
+                        LogEntry e = Read(f);
+                        if (e != null) entries[r.Key][f] = e; else entries[r.Key].Remove(f);
+                    }
+                }
+            }
+        }
+        Dictionary<string, LogEntry> m;
+        if (!entries.TryGetValue(key, out m)) return null;
+        double now = (DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+        List<LogEntry> outList = new List<LogEntry>();
+        foreach (LogEntry e in m.Values) if (now - e.T < Keep) outList.Add(e);
+        return outList.ToArray();
+    }
+
+    static LogEntry Read(string path) {
+        try {
+            using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                long size = fs.Length, chunk = 512 * 1024, start = size > chunk ? size - chunk : 0;
+                fs.Seek(start, SeekOrigin.Begin);
+                byte[] buf = new byte[size - start];
+                int got = 0; while (got < buf.Length) { int n = fs.Read(buf, got, buf.Length - got); if (n <= 0) break; got += n; }
+                string[] lines = Encoding.UTF8.GetString(buf, 0, got).Split('\n');
+                JavaScriptSerializer js = new JavaScriptSerializer(); js.MaxJsonLength = int.MaxValue;
+                for (int i = lines.Length - 1; i >= (start > 0 ? 1 : 0); i--) {
+                    string line = lines[i].Trim();
+                    if (line.Length == 0 || line.IndexOf("\"timestamp\"", StringComparison.Ordinal) < 0) continue;
+                    Dictionary<string, object> o;
+                    try { o = js.DeserializeObject(line) as Dictionary<string, object>; } catch { continue; }
+                    if (o == null || !o.ContainsKey("timestamp")) continue;
+                    DateTime ts;
+                    if (!DateTime.TryParse(Convert.ToString(o["timestamp"]), null, System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out ts)) continue;
+                    return Summary(o, (ts - new DateTime(1970, 1, 1)).TotalSeconds);
+                }
+            }
+        } catch { }
+        return null;
+    }
+
+    static string Str(Dictionary<string, object> o, string k) { object v; return o != null && o.TryGetValue(k, out v) && v is string ? (string)v : null; }
+
+    static LogEntry Summary(Dictionary<string, object> o, double t) {
+        object mo, po; o.TryGetValue("message", out mo); o.TryGetValue("payload", out po);
+        Dictionary<string, object> msg = mo as Dictionary<string, object>, payload = po as Dictionary<string, object>;
+        string ptype = Str(payload, "type");
+        bool tool = ptype == "function_call" || ptype == "local_shell_call";
+        object co; if (msg != null && msg.TryGetValue("content", out co) && co is object[])
+            foreach (object c in (object[])co) { Dictionary<string, object> cd = c as Dictionary<string, object>; if (Str(cd, "type") == "tool_use") tool = true; }
+        LogEntry e = new LogEntry();
+        e.T = t; e.Type = Str(o, "type") ?? ""; e.Tool = tool;
+        e.Sub = Str(o, "subtype") ?? ptype ?? Str(o, "operation") ?? "";
+        e.Stop = Str(msg, "stop_reason") ?? "";
+        return e;
+    }
+}
+
+// 다른 곳에서 신호가 오면(두 번째 실행 → 창 열기) 화면 스레드에서 바로 실행. 매초 확인하지 않음.
+public static class Signal {
+    public static void OnSet(WaitHandle h, System.Windows.Threading.Dispatcher d, Action a) {
+        ThreadPool.RegisterWaitForSingleObject(h, delegate (object s, bool timedOut) { d.BeginInvoke(a); }, null, -1, false);
+    }
+}
+}
+'@
+[AIWatchdog.AiLogs]::Start()
+
 $ES_HOLD         = [uint32]2147483649   # ES_CONTINUOUS | ES_SYSTEM_REQUIRED
 $ES_HOLD_DISPLAY = [uint32]2147483651   # + ES_DISPLAY_REQUIRED
 $ES_RELEASE      = [uint32]2147483648   # ES_CONTINUOUS
 
 # ---------------------------------------------------------------- 기본 감시 대상
 $presets = @(
-    @{ id = 'claude';      label = 'Claude';          names = 'claude';             mode = 'cpu' }
+    @{ id = 'claude';      label = 'Claude';          names = 'claude';             mode = 'cpu'; logs = 'claude' }
     @{ id = 'chatgpt';     label = 'ChatGPT';         names = 'ChatGPT';            mode = 'cpu' }
-    @{ id = 'codex';       label = 'Codex';           names = 'codex';              mode = 'cpu' }
+    @{ id = 'codex';       label = 'Codex';           names = 'codex';              mode = 'cpu'; logs = 'codex' }
     @{ id = 'cursor';      label = 'Cursor';          names = 'Cursor';             mode = 'cpu' }
     @{ id = 'antigravity'; label = 'Antigravity';     names = 'Antigravity';        mode = 'cpu' }
     @{ id = 'ollama';      label = 'Ollama';          names = 'ollama, ollama app'; mode = 'cpu' }
@@ -394,6 +644,7 @@ $iconData = @{
     tune = 'M4,7 H14 M18,7 H20 M4,17 H6 M10,17 H20 M14,5 V9 M18,5 V9 M6,15 V19 M10,15 V19'
 }
 $helperNames = @('conhost', 'crashpad_handler', 'werfault', 'openconsole')
+$shellNames = @('cmd', 'powershell', 'pwsh', 'bash', 'sh', 'wsl', 'git-bash')
 
 # ---------------------------------------------------------------- 화면 (XAML)
 $xaml = @'
@@ -2040,7 +2291,7 @@ function Find-Target([string]$id) {
 function Get-TState([string]$id) {
     if (-not $script:tstate.ContainsKey($id)) {
         $script:tstate[$id] = @{
-            prevCpu = 0.0; prevDesc = 0.0; prevTime = (Get-Date); first = $true
+            prevCpu = 0.0; prevDesc = 0.0; prevShell = 0.0; prevTime = (Get-Date); first = $true; logBased = $false; aiCount = 0
             known = (New-Object 'System.Collections.Generic.HashSet[int]')
             lastAct = [datetime]::MinValue; lastLocal = [datetime]::MinValue
             pct = 0.0; gpu = 0.0; mem = 0.0; running = $false
@@ -2366,7 +2617,7 @@ function Load-Settings {
             if ($null -ne $cfg.auto)     { $ui.SwAuto.IsChecked    = [bool]$cfg.auto }
             if ($null -ne $cfg.awake)    { $ui.SwAwake.IsChecked   = [bool]$cfg.awake }
             if ($null -ne $cfg.display)  { $ui.SwDisplay.IsChecked = [bool]$cfg.display }
-            if ($null -ne $cfg.userIdle) { $ui.SwUser.IsChecked    = [bool]$cfg.userIdle }
+            # userIdle 은 더 이상 끌 수 없음 (사용 중이면 항상 미룸)
             if ($null -ne $cfg.gpu)      { $ui.SwGpu.IsChecked     = [bool]$cfg.gpu }
             if ($null -ne $cfg.meters)   { $ui.SwMeters.IsChecked  = [bool]$cfg.meters }
         } catch {}
@@ -2443,6 +2694,7 @@ function Sync-Controls {
     Set-PanelOn $ui.LockPanel ($ui.SwLock.IsChecked -eq $true)
     Set-PanelOn $ui.PushPanel ($ui.SwPush.IsChecked -eq $true)
     $ui.SwDisplay.IsEnabled = ($ui.SwAwake.IsChecked -eq $true)
+    $ui.SwUser.IsChecked = $true; $ui.SwUser.IsEnabled = $false
     # 규칙 칩 (설정 스위치가 기준)
     $ui.ChAwake.IsChecked    = ($ui.SwAwake.IsChecked -eq $true)
     $ui.ChNet.IsChecked      = ($ui.SwNet.IsChecked -eq $true)
@@ -2525,7 +2777,7 @@ function Update-Meters {
     if ($null -ne $script:cpuCounter) {
         try { $script:cpuNow = [math]::Min(100, [double]$script:cpuCounter.NextValue()) } catch { $script:cpuCounter = $null }
     }
-    if ($ui.SwMeters.IsChecked -ne $true) { return }
+    if ($ui.SwMeters.IsChecked -ne $true -or -not $window.IsVisible) { return }   # 창이 숨어 있으면 그리지 않음
     Set-Meter $ui.CpuLoad $ui.CpuBar $script:cpuNow
 
     $memInfo = [AIWatchdog.Native]::Memory()
@@ -2619,91 +2871,59 @@ function Read-GpuByPid {
     return $res
 }
 
+# ---------------------------------------------------------------- AI 대화 기록으로 판정 (맥판 logic.js 의 logWorking 과 같음)
+# "AI 가 일하는 중" = 프로그램이 켜진 게 아니라 그 안에서 AI 가 실제로 일하는 것.
+$LOG_FRESH = 10; $LOG_REQUEST = 15 * 60; $LOG_TOOL = 30 * 60; $LOG_OTHER = 120
+function Test-LogEnded($e) {
+    return (($e.Type -eq 'system' -and ($e.Sub -eq 'stop_hook_summary' -or $e.Sub -eq 'turn_duration')) -or
+        ($e.Type -eq 'assistant' -and $e.Stop -eq 'end_turn' -and -not $e.Tool) -or
+        $e.Sub -eq 'task_complete' -or $e.Sub -eq 'turn_aborted')
+}
+function Get-LogWorking($entries, [double]$nowUnix) {
+    $count = 0
+    foreach ($e in @($entries)) {
+        if ($null -eq $e -or (Test-LogEnded $e)) { continue }
+        $age = $nowUnix - $e.T
+        $limit = $(if ($e.Type -eq 'api-request') { $LOG_REQUEST } elseif ($e.Type -eq 'assistant' -and $e.Tool) { $LOG_TOOL } else { $LOG_OTHER })
+        if ($age -le $LOG_FRESH -or $age -le $limit) { $count++ }
+    }
+    return $count
+}
+
 function Update-Signals {
     $now = Get-Date
+    $nowUnix = ([DateTimeOffset]$now).ToUnixTimeMilliseconds() / 1000.0
     $enabled = @(Get-Enabled)
 
-    $allProcs = @(Get-Process -ErrorAction SilentlyContinue)
-    $byName = @{}
-    $byId = @{}
-    foreach ($p in $allProcs) {
-        $k = $p.ProcessName.ToLower()
-        if (-not $byName.ContainsKey($k)) { $byName[$k] = New-Object System.Collections.ArrayList }
-        [void]$byName[$k].Add($p)
-        $byId[[int]$p.Id] = $p
-    }
-
-    $tprocs = @{}
+    # 프로세스 목록은 스냅숏 한 번 (이름·부모만). CPU·메모리는 감시 대상 트리에만 읽음
+    [AIWatchdog.Procs]::Take()
+    $infos = @{}
     $anyRunning = $false
     foreach ($t in $enabled) {
-        $plist = @()
-        foreach ($n in @(Split-Names $t.names)) { if ($byName.ContainsKey($n)) { $plist += $byName[$n].ToArray() } }
-        $tprocs[$t.id] = $plist
-        if ($plist.Count -gt 0) { $anyRunning = $true }
-    }
-
-    # 부모-자식 관계 (한 번만 조회)
-    $kids = @{}
-    if ($anyRunning) {
-        foreach ($q in @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name -ErrorAction SilentlyContinue)) {
-            $pp = [int]$q.ParentProcessId
-            if (-not $kids.ContainsKey($pp)) { $kids[$pp] = New-Object System.Collections.ArrayList }
-            [void]$kids[$pp].Add($q)
-        }
+        $info = [AIWatchdog.Procs]::Target([string[]]@(Split-Names $t.names), [string[]]$helperNames, [string[]]$shellNames)
+        $infos[$t.id] = $info
+        if ($info.Running) { $anyRunning = $true }
     }
     $gpuMap = @{}
     $useGpu = ($ui.SwGpu.IsChecked -eq $true)
-    if (($ui.SwMeters.IsChecked -eq $true) -or ($anyRunning -and $useGpu)) {
+    if ((($ui.SwMeters.IsChecked -eq $true) -and $window.IsVisible) -or ($anyRunning -and $useGpu)) {
         $gpuRaw = Read-GpuByPid
         if ($useGpu) { $gpuMap = $gpuRaw }
     }
 
     foreach ($t in $enabled) {
         $st = Get-TState $t.id
-        $plist = @($tprocs[$t.id])
-        $st.running = ($plist.Count -gt 0)
+        $info = $infos[$t.id]
+        $st.running = $info.Running
         $first = $st.first
+        $memBytes = $info.Mem
 
-        $cpu = 0.0
-        $memBytes = 0.0
-        foreach ($p in $plist) {
-            try { $cpu += [double]$p.TotalProcessorTime.TotalSeconds } catch {}
-            try { $memBytes += [double]$p.WorkingSet64 } catch {}
-        }
-
-        # 이 프로그램이 띄운 하위 프로세스 (자기 자신과 보조 프로세스는 제외)
-        $own = @(Split-Names $t.names)
         $descIds = New-Object 'System.Collections.Generic.HashSet[int]'
-        if ($st.running) {
-            $queue = New-Object System.Collections.Queue
-            $seen = New-Object 'System.Collections.Generic.HashSet[int]'
-            foreach ($p in $plist) { $queue.Enqueue([int]$p.Id); [void]$seen.Add([int]$p.Id) }
-            while ($queue.Count -gt 0) {
-                $qid = $queue.Dequeue()
-                if ($kids.ContainsKey($qid)) {
-                    foreach ($child in $kids[$qid]) {
-                        $cid = [int]$child.ProcessId
-                        if ($seen.Add($cid)) {
-                            $queue.Enqueue($cid)
-                            $nm = ([string]$child.Name).ToLower() -replace '\.exe$', ''
-                            if (($own -notcontains $nm) -and ($helperNames -notcontains $nm)) { [void]$descIds.Add($cid) }
-                        }
-                    }
-                }
-            }
-        }
-        $descCpu = 0.0
-        foreach ($dId in $descIds) {
-            if ($byId.ContainsKey($dId)) {
-                try { $descCpu += [double]$byId[$dId].TotalProcessorTime.TotalSeconds } catch {}
-                try { $memBytes += [double]$byId[$dId].WorkingSet64 } catch {}
-            }
-        }
+        foreach ($dId in $info.DescIds) { [void]$descIds.Add([int]$dId) }
 
         $gpu = 0.0
-        if ($gpuMap.Count -gt 0) {
-            foreach ($p in $plist) { $pk = [int]$p.Id; if ($gpuMap.ContainsKey($pk)) { $gpu += $gpuMap[$pk] } }
-            foreach ($dId in $descIds) { if ($gpuMap.ContainsKey($dId)) { $gpu += $gpuMap[$dId] } }
+        if ($gpuMap.Count -gt 0 -and $st.running) {
+            foreach ($k in @($gpuMap.Keys)) { if ($descIds.Contains([int]$k) -or $info.OwnIds -contains [int]$k) { $gpu += $gpuMap[$k] } }
         }
 
         $newFound = $false
@@ -2714,14 +2934,23 @@ function Update-Signals {
 
         $dt = ($now - $st.prevTime).TotalSeconds
         if ($dt -le 0) { $dt = 1 }
-        $pct  = [math]::Max(0, $cpu - $st.prevCpu) * 100 / $dt
-        $lpct = [math]::Max(0, $descCpu - $st.prevDesc) * 100 / $dt
-        if ($first) { $pct = 0; $lpct = 0; $gpu = 0 }
-        $st.prevCpu = $cpu; $st.prevDesc = $descCpu; $st.prevTime = $now
+        $pct  = [math]::Max(0, $info.OwnCpu - $st.prevCpu) * 100 / $dt
+        $lpct = [math]::Max(0, $info.DescCpu - $st.prevDesc) * 100 / $dt
+        $spct = [math]::Max(0, $info.ShellCpu - $st.prevShell) * 100 / $dt
+        if ($first) { $pct = 0; $lpct = 0; $spct = 0; $gpu = 0 }
+        $st.prevCpu = $info.OwnCpu; $st.prevDesc = $info.DescCpu; $st.prevShell = $info.ShellCpu; $st.prevTime = $now
         $st.first = (-not $st.running)      # 꺼져 있으면 다음에 켜질 때 기준을 새로 잡음
         $st.pct = $pct; $st.gpu = $gpu; $st.mem = $memBytes
 
-        if ($st.running -and -not $first) {
+        # 대화 기록이 있는 앱(Claude·Codex)은 기록으로만 "AI 작업"을 봄 — 창을 그리는 CPU, 대화를 열 때 켜지는
+        # MCP 서버 같은 하위 프로세스는 세지 않음. 셸에서 실행한 명령이 CPU 를 쓰면(빌드 등) "명령 실행 중".
+        $st.logBased = ($t.logs -and $t.mode -ne 'alive' -and [AIWatchdog.AiLogs]::Has($t.logs))
+        $st.aiCount = 0
+        if ($st.running -and $st.logBased) {
+            $st.aiCount = Get-LogWorking ([AIWatchdog.AiLogs]::Snapshot($t.logs)) $nowUnix
+            if ($st.aiCount -gt 0) { $st.lastAct = $now }
+            if (-not $first -and $spct -ge 1.0) { $st.lastLocal = $now }
+        } elseif ($st.running -and -not $first) {
             if ($t.mode -eq 'alive') { $st.lastAct = $now }
             if ($pct -ge $script:cpuTh) { $st.lastAct = $now }
             if ($gpu -ge 5) { $st.lastAct = $now }
@@ -2754,8 +2983,12 @@ function Update-AgentRows($enabled, [datetime]$now) {
         $lit = $true
         if (-not $st.running) {
             $r.Dot.Fill = $C.Off; $r.Stat.Text = T 'hero.off'; $lit = $false
+        } elseif ($st.logBased -and $st.aiCount -gt 0) {
+            $r.Stat.Text = $(if ($st.aiCount -gt 1) { (T 'agent.aiN') -f $st.aiCount } else { T 'agent.ai' })
         } elseif (($now - $st.lastLocal).TotalSeconds -lt 30) {
             $r.Stat.Text = T 'agent.cmd'
+        } elseif ($st.logBased) {
+            $r.Dot.Fill = $C.Moon; $r.Stat.Text = T 'hero.idle'; $lit = $false
         } elseif ($t.mode -eq 'alive') {
             $r.Stat.Text = T 'agent.running'
         } elseif ($st.gpu -ge 5) {
@@ -2798,10 +3031,9 @@ function Update-Auto {
     if (Test-QuietTime) { $script:quietNow = $true; return }
 
     $eff = $aiIdle - $script:graceSec
-    if ($ui.SwUser.IsChecked -eq $true) {
-        $u = [AIWatchdog.Native]::IdleMillis() / 1000.0
-        if ($u -lt $eff) { $eff = $u; $script:userBusy = ($u -lt 30) }
-    }
+    # 키보드·마우스를 쓰는 중이면 항상 미룸 (끌 수 없음): AI 가 쉰 시간과 사람이 손을 뗀 시간 중 짧은 쪽으로 셈
+    $u = [AIWatchdog.Native]::IdleMillis() / 1000.0
+    if ($u -lt $eff) { $eff = $u; $script:userBusy = ($u -lt 30) }
     if ($ui.SwNet.IsChecked -eq $true) {
         $netEff = (Get-NetIdleSeconds) - $script:graceSec
         if ($netEff -lt $eff) { $eff = [math]::Max(0, $netEff); $script:netBusy = ($netEff -lt 0) }
@@ -2849,6 +3081,12 @@ function Update-Deadline {
     if ($script:deadlineFired -eq $occ) { return }
     if ($ui.SwDeadlineWait.IsChecked -eq $true -and $script:running -and (Get-IdleSeconds) -lt $script:graceSec) {
         $script:deadlineWaiting = $true
+        return
+    }
+    # 사람이 쓰는 중이면 손을 뗀 지 2분이 될 때까지 기다림
+    if (([AIWatchdog.Native]::IdleMillis() / 1000.0) -lt 120) {
+        $script:deadlineWaiting = $true
+        $script:userBusy = $true
         return
     }
     $script:deadlineFired = $occ
@@ -2956,8 +3194,13 @@ function Invoke-Action([int]$a) {
         }
     }
 }
+$script:pendingWhy = ''
+$script:pendingStart = Get-Date
 function Start-Pending([int]$a, [int]$sec, [string]$why) {
     $script:pending = $a
+    $script:pendingWhy = $why               # 'auto' | 'away' | 'deadline' = 자동 (입력이 생기면 취소), '' = 사람이 직접 누름
+    $script:pendingStart = Get-Date
+    Set-Pace
     $script:pendingTotal = $sec
     $script:deadline = (Get-Date).AddSeconds($sec)
     $script:remain = $sec
@@ -2974,11 +3217,22 @@ function Start-Pending([int]$a, [int]$sec, [string]$why) {
 }
 function Cancel-Pending {
     $script:pending = 0
+    $script:pendingWhy = ''
     $window.Topmost = $false
     Render
 }
 function Update-Pending {
     if ($script:pending -eq 0) { return }
+    # 자동으로 시작한 예고 중에 키보드·마우스를 만지면 취소. 손을 떼면 처음부터 다시 셈
+    if ($script:pendingWhy) {
+        $u = [AIWatchdog.Native]::IdleMillis() / 1000.0
+        if ($u -lt ((Get-Date) - $script:pendingStart).TotalSeconds - 1.5) {
+            if ($script:pendingWhy -eq 'auto') { $script:armed = $true }
+            if ($script:pendingWhy -eq 'deadline') { $script:deadlineFired = [datetime]::MinValue }
+            Cancel-Pending
+            return
+        }
+    }
     $script:remain = [int][math]::Ceiling(($script:deadline - (Get-Date)).TotalSeconds)
     if ($script:remain -le 0) {
         $a = $script:pending
@@ -3314,17 +3568,30 @@ $miExit.Add_Click({ Exit-App })
 $app.Add_SessionEnding({ $script:reallyExit = $true; Save-Settings })
 
 # ---------------------------------------------------------------- 타이머
+# 창이 보이거나 곧 실행할 동작이 있으면 1초, AI 가 일하는 중·세는 중이면 5초, 아무 일 없으면 15초.
+# (예전: 창이 숨어 있어도 1초마다 전부 계산하고 3초마다 프로세스 전체·WMI 를 훑음)
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(1)
+function Set-Pace {
+    $vis = $window.IsVisible -and $window.WindowState -ne [System.Windows.WindowState]::Minimized
+    $busy = ($script:running -and (Get-IdleSeconds) -lt $script:graceSec) -or $script:autoRemain -ge 0 -or $script:awayRemain -ge 0 -or
+        (Test-ForceAwake) -or (Test-NetBusy) -or $script:deadlineWaiting
+    $sec = $(if ($vis -or $script:pending -ne 0) { 1 } elseif ($busy) { 5 } else { 15 })
+    if ($timer.Interval.TotalSeconds -ne $sec) { $timer.Interval = [TimeSpan]::FromSeconds($sec) }
+}
+$window.Add_IsVisibleChanged({ Set-Pace })
+$window.Add_StateChanged({ Set-Pace })
+# 두 번째 실행이 "창을 열라"고 알리면 바로 엶 (매초 확인하지 않음)
+[AIWatchdog.Signal]::OnSet($script:showEvent, $window.Dispatcher, [Action]{ Show-Window })
 $timer.Add_Tick({
     try {
         $script:tick++
-        if ($script:showEvent.WaitOne(0)) { Show-Window }
-        if (($script:tick % 3) -eq 1) {
+        $fast = ($timer.Interval.TotalSeconds -le 1)
+        if (-not $fast -or ($script:tick % 3) -eq 1) {
             Update-Signals
             Update-Hold
         }
-        Update-Net
+        if ($ui.SwNet.IsChecked -eq $true -or $window.IsVisible) { Update-Net }
         Update-Meters
         Update-Session
         Update-Auto
@@ -3333,8 +3600,9 @@ $timer.Add_Tick({
         Update-Lock
         Update-Pending
         Render
+        Set-Pace
         if ($script:dirty -and ($script:tick % 5) -eq 0) { Save-Settings }
-        if ($script:themeMode -eq 'system' -and ($script:tick % 15) -eq 0 -and (Get-SystemTheme) -ne $script:themeEff) { Apply-Theme }
+        if ($script:themeMode -eq 'system' -and $window.IsVisible -and ($script:tick % 15) -eq 0 -and (Get-SystemTheme) -ne $script:themeEff) { Apply-Theme }
         if ($script:lastError -and ((Get-Date) - $script:errorAt).TotalSeconds -gt 10) { $script:lastError = '' }
     } catch {
         $script:lastError = (T 'err.generic') -f $_.Exception.Message

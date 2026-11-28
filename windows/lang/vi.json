@@ -210,6 +210,8 @@
   "tg.err.chat": "Không tìm thấy cuộc trò chuyện. Gửi /start cho bot rồi nhấn Tìm lại.",
   "tg.err.blocked": "Bot không thể nhắn cho bạn. Gửi /start cho bot trong Telegram, và bỏ chặn nếu đã chặn.",
   "tg.err.network": "Không kết nối được máy chủ Telegram. Mạng công ty hoặc trường học có thể chặn Telegram.",
-  "tg.detail": "Chi tiết: {0}"
+  "tg.detail": "Chi tiết: {0}",
+  "agent.ai": "AI đang làm việc",
+  "agent.aiN": "AI đang làm việc ({0} cuộc trò chuyện)"
  }
 }
