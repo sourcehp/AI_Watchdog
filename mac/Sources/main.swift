@@ -111,7 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
-        panel.contentView = web
+        panel.contentView = parking     // 화면은 창을 처음 열 때 붙임 (숨은 채 시작하면 창에 붙지 않게)
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
 
         let res = Bundle.main.resourceURL!
@@ -352,10 +352,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     /// 떼어 둔 동안에도 자바스크립트(판정)는 그대로 돎.
     private let parking = NSView()
     private func parkWeb() {
+        web.isHidden = true
         guard web.superview != nil else { return }
         panel.contentView = parking
     }
     private func unparkWeb() {
+        web.isHidden = false
         guard panel.contentView !== web else { return }
         web.frame = NSRect(origin: .zero, size: panel.frame.size)
         panel.contentView = web

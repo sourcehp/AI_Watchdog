@@ -75,7 +75,9 @@ P
 
 measure idle
 echo "--- $NAME sample (idle)"
-sample $APID 5 2>/dev/null | sed -n '/Call graph/,/Total number in stack/p' | grep -E "^ +[0-9]+ " | awk '$1>=3' | cut -c1-160 | head -70
+sample $APID 5 2>/dev/null > /tmp/sample.txt
+sed -n '/Call graph/,/Total number in stack/p' /tmp/sample.txt | grep -E "^ +[0-9]+ Thread" | cut -c1-160 | head -20
+echo "--- display link stack"; awk '/CVDisplayLink/{f=1} f{print} /^ +[0-9]+ Thread/ && f && !/CVDisplayLink/{exit}' /tmp/sample.txt | grep -oE "[A-Za-z_:<>~ ]+\(in [A-Za-z0-9_.]+\)" | awk '!seen[$0]++' | head -40
 mkdir -p /tmp/fake && cp /usr/bin/yes /tmp/fake/claude
 /tmp/fake/claude > /dev/null & FAKE=$!
 sleep 20
