@@ -43,6 +43,9 @@ foreach ($v in $versions) {
         $c0 = Cpu $p.Id
         Start-Sleep $sec
         $c1 = Cpu $p.Id
+        # 깨워 두기 요청이 있는지 (busy 에서는 AI 작업 중으로 보고 PC 를 깨워 둬야 함)
+        $req = (powercfg /requests | Out-String) -replace '\s+', ' '
+        "$($v.name) $case keep-awake request by powershell: $($req -match 'powershell')"
         if ($fake) { Stop-Process -Id $fake.Id -Force -ErrorAction SilentlyContinue }
         $line = '{0} {1} cpu_sec={2:0.000} window_sec={3} alive={4}' -f $v.name, $case, ($c1 - $c0), $sec, (-not $p.HasExited)
         $line | Tee-Object -Append (Join-Path $out 'summary.txt')
