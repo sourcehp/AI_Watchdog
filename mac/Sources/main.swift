@@ -21,6 +21,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private var panel: Panel!
     private var web: WKWebView!
     private var timer: Timer?
+    private var paceSec: TimeInterval = 15        // 창이 숨어 있을 때 측정 주기 (화면이 상황에 맞게 정함)
+    private var needHw = false, needNet = false   // 숨어 있어도 온도(팬 커브)·네트워크(다운로드 규칙)가 필요한지
+    private var watchNames: [String] = []         // 감시할 프로세스 이름 (소문자)
+    private var tickInterval: TimeInterval = 0
+    private let push = Push()
     private var ready = false
     private var wokeUp = false
     private var startHidden = false
@@ -114,11 +119,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
 
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.wokeUp = true
+            self?.tick()
         }
-        let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in self?.tick() }
-        t.tolerance = 0.2
-        RunLoop.main.add(t, forMode: .common)     // 메뉴가 열려 있어도 계속 돎
-        timer = t
+        // 창이 보이면 1초마다, 숨으면 화면이 정한 주기(5~15초)로 — 창을 열고 닫을 때 바로 바꿈
+        NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: panel, queue: .main) { [weak self] _ in
+            self?.reschedule(now: true)
+        }
+        reschedule(now: false)
+    }
+
+    /// 측정 주기를 다시 정함. 주기가 길수록 macOS 가 다른 깨우기와 묶을 수 있게 여유(tolerance)도 크게 줌.
+    private func reschedule(now: Bool) {
+        let want: TimeInterval = panel.isVisible ? 1 : paceSec
+        if want != tickInterval || timer == nil {
+            timer?.invalidate()
+            let t = Timer(timeInterval: want, repeats: true) { [weak self] _ in self?.tick() }
+            t.tolerance = want <= 1 ? 0.2 : want * 0.2
+            RunLoop.main.add(t, forMode: .common)     // 메뉴가 열려 있어도 계속 돎
+            timer = t
+            tickInterval = want
+        }
+        if now { tick() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -140,11 +161,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             "sysLang": Locale.preferredLanguages.first ?? "en",
             "startup": Power.startupEnabled,
             "version": Updater.current,
+            "tgToken": Push.token() != nil,
         ]
         if let d = try? Data(contentsOf: settingsURL), let s = try? JSONSerialization.jsonObject(with: d) { data["settings"] = s }
         call("AW.init", data)
         // 확인용: open "AI Watchdog.app" --args -startView tok  (main|sys|fan|tok)
         if let v = UserDefaults.standard.string(forKey: "startView") { call("AW.show", v) }
+        // 확인용(측정): --args -startHidden YES — 창 없이 메뉴 막대에서만 시작
+        if UserDefaults.standard.bool(forKey: "startHidden") { startHidden = true }
         // 확인용: --args -debugJS "자바스크립트" — 3초 뒤 화면에서 실행하고 결과를 debug.log 에 남김
         if let js = UserDefaults.standard.string(forKey: "debugJS") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
@@ -156,27 +180,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if !startHidden { openWindow() }
     }
 
-    // ---------------------------------------------------------------- 1초마다 측정해서 화면에 넘김
+    // ---------------------------------------------------------------- 측정해서 화면에 넘김 (창이 보이면 1초, 숨으면 5~15초)
     private func tick() {
         guard ready else { return }
-        let procs = Probe.processes().map { ["pid": $0.pid, "ppid": $0.ppid, "name": $0.name, "cpuSec": $0.cpuSec, "mem": $0.mem] as [String: Any] }
-        var s: [String: Any] = ["procs": procs, "userIdleSec": Probe.userIdleSeconds()]
+        let visible = panel.isVisible
+        let procs = Probe.watched(watchNames).map { ["pid": $0.pid, "ppid": $0.ppid, "name": $0.name, "cpuSec": $0.cpuSec, "mem": $0.mem] as [String: Any] }
+        var s: [String: Any] = ["procs": procs, "userIdleSec": Probe.userIdleSeconds(), "vis": visible]
         s["cpuPct"] = Probe.cpuPercent() ?? NSNull()
-        if panel.isVisible {           // 사용량 막대는 창이 보일 때만 잼 (숨어 있을 땐 일을 덜 함)
+        if visible || needNet { s["netBytes"] = Probe.networkBytes() }
+        if visible {           // 사용량 막대는 창이 보일 때만 잼 (숨어 있을 땐 일을 덜 함)
             let mem = Probe.memory()
             s["memTotal"] = mem.total; s["memUsed"] = mem.used
-            s["netBytes"] = Probe.networkBytes()
             s["gpuPct"] = Probe.gpuPercent() ?? NSNull()
             s["gpuName"] = Probe.chipName
         } else {
             s["gpuPct"] = "skip"
         }
-        // 팬·온도는 팬 커브 계산에 필요해서 항상 잼 (가벼움)
-        s["fans"] = Sensors.fans()
-        s["temps"] = Sensors.temperatures()
+        // 팬·온도는 창이 보이거나 팬 커브를 적용 중일 때만 (SMC 읽기)
+        if visible || needHw {
+            s["fans"] = Sensors.fans()
+            s["temps"] = Sensors.temperatures()
+        }
         s["fanHelper"] = fan.status
-        s["aiLogs"] = aiLogs.snapshot()      // AI 대화 기록의 마지막 줄들 (Claude·Codex)
-        if panel.isVisible {
+        s["aiLogs"] = aiLogs.snapshot()      // AI 대화 기록의 마지막 줄들 (Claude·Codex) — 파일이 바뀔 때만 읽어 둔 것
+        if visible {
             if slowTick % 5 == 0 {      // 배터리·저장 공간·네트워크 이름은 5초마다
                 slow["battery"] = Sensors.battery() ?? NSNull()
                 slow["disk"] = Sensors.storage()
@@ -217,6 +244,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             case "shutdown": if let e = power.shutdown() { call("AW.error", e) }
             default: break
             }
+        case "lock":
+            power.lockScreen(thenScreenOff: m["screen"] as? Bool ?? false)
+        case "pace":
+            if let sec = (m["sec"] as? NSNumber)?.doubleValue { paceSec = min(30, max(1, sec)) }
+            needHw = m["hw"] as? Bool ?? false
+            needNet = m["net"] as? Bool ?? false
+            reschedule(now: false)
+        case "watch":
+            watchNames = (m["names"] as? [String] ?? []).map { $0.lowercased() }.filter { !$0.isEmpty }
+        case "push":
+            let test = m["test"] as? Bool ?? false
+            push.send(m) { [weak self] r in if test { var d = r; d["test"] = true; self?.call("AW.push", d) } else if r["ok"] as? Bool != true { self?.debugLog("push failed: \(r)") } }
+        case "tgToken":
+            Push.setToken(m["token"] as? String ?? "")
+        case "tgFind":
+            push.findChat { [weak self] r in self?.call("AW.tgFound", r) }
         case "save":
             if let s = m["settings"], JSONSerialization.isValidJSONObject(s), let d = try? JSONSerialization.data(withJSONObject: s, options: [.prettyPrinted, .sortedKeys]) {
                 try? d.write(to: settingsURL, options: .atomic)
@@ -242,6 +285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             }
         case "hide":
             panel.orderOut(nil)
+            reschedule(now: false)
         case "menu":
             miOpen.title = m["open"] as? String ?? miOpen.title
             miWake.title = m["wake1h"] as? String ?? miWake.title
@@ -299,6 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             statusItem.menu = nil
         } else if panel.isVisible {
             panel.orderOut(nil)
+            reschedule(now: false)
         } else {
             openWindow()
         }
@@ -308,6 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if !panel.isVisible { placeUnderIcon() }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
+        reschedule(now: true)
     }
 
     private func placeUnderIcon() {
