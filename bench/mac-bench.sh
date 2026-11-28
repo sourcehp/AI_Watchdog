@@ -13,7 +13,7 @@ SUP="$HOME/Library/Application Support/AIWatchdog"
 mkdir -p "$SUP"
 # 처음 실행 화면이 뜨지 않게 설정 파일을 미리 둠 (Claude 만 감시)
 cat > "$SUP/settings.json" <<'J'
-{"version":1,"lang":"en","targets":[{"id":"claude","enabled":true,"preset":true}],"auto":false,"awake":true,"notify":false,"meters":true}
+{"version":1,"lang":"en","targets":[{"id":"claude","enabled":true,"preset":true}],"auto":false,"away":false,"awake":true,"notify":false,"meters":true}
 J
 pkill -f "AI Watchdog.app" 2>/dev/null; sleep 1
 before_wc=$(pgrep -f com.apple.WebKit.WebContent | sort)
@@ -74,6 +74,8 @@ P
 }
 
 measure idle
+echo "--- $NAME sample (idle)"
+sample $APID 5 2>/dev/null | sed -n '/Call graph/,/Total number in stack/p' | grep -E "^ +[0-9]+ " | awk '$1>=3' | cut -c1-160 | head -70
 mkdir -p /tmp/fake && cp /usr/bin/yes /tmp/fake/claude
 /tmp/fake/claude > /dev/null & FAKE=$!
 sleep 20
