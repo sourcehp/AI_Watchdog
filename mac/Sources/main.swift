@@ -177,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
         ready = true
         tick()
-        if !startHidden { openWindow() }
+        if !startHidden { openWindow() } else { parkWeb() }
     }
 
     // ---------------------------------------------------------------- 측정해서 화면에 넘김 (창이 보이면 1초, 숨으면 5~15초)
@@ -284,8 +284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
                 panel.level = .normal
             }
         case "hide":
-            panel.orderOut(nil)
-            reschedule(now: false)
+            hideWindow()
         case "menu":
             miOpen.title = m["open"] as? String ?? miOpen.title
             miWake.title = m["wake1h"] as? String ?? miWake.title
@@ -342,14 +341,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
         } else if panel.isVisible {
-            panel.orderOut(nil)
-            reschedule(now: false)
+            hideWindow()
         } else {
             openWindow()
         }
     }
 
+    /// 창을 숨기면 화면(WKWebView)을 창에서 떼어 둠. 창에 붙어 있으면 숨어 있어도 WebKit 이
+    /// 화면 갱신 타이머(CVDisplayLink, 초당 60번)를 계속 돌려 맥을 깨움 (2026-11-28 측정: 숨긴 창에서 초당 ~60번).
+    /// 떼어 둔 동안에도 자바스크립트(판정)는 그대로 돎.
+    private let parking = NSView()
+    private func parkWeb() {
+        guard web.superview != nil else { return }
+        panel.contentView = parking
+    }
+    private func unparkWeb() {
+        guard panel.contentView !== web else { return }
+        web.frame = NSRect(origin: .zero, size: panel.frame.size)
+        panel.contentView = web
+    }
+    private func hideWindow() {
+        panel.orderOut(nil)
+        parkWeb()
+        reschedule(now: false)
+    }
+
     @objc private func openWindow() {
+        unparkWeb()
         if !panel.isVisible { placeUnderIcon() }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
