@@ -350,3 +350,140 @@ test('appTerminalCommandIsNotAiForLogTargets', () => {
   }
   assert.equal(st.t.claude.status, 'idle');
 });
+
+// ---------------------------------------------------------------- 사람이 쓰는 중이면 자동 동작 안 함 (2026-11-28)
+test('userBusyDelaysEvenIfOldToggleOff', () => {
+  const st = L.createState(base({ userIdle: false }));   // 예전 설정 파일에 꺼 둔 값이 있어도 항상 지킴
+  run(st, 1000, 5, 0.5);
+  let fired = null;
+  for (let t = 1005; t < 1005 + 900; t++) {
+    L.ingest(st, smp(st._cpu, [], 3), t);
+    const r = L.step(st, t);
+    if (r.fire || r.alert) fired = t;
+  }
+  assert.equal(fired, null);
+});
+
+test('autoPendingCancelsOnInputThenRecounts', () => {
+  const st = L.createState(base({ graceSec: 30, idleMin: 1 }));
+  run(st, 1000, 5, 0.5);
+  let t = 1005, u = 0, alertAt = null;
+  for (; t < 1300 && !alertAt; t++) { L.ingest(st, smp(st._cpu, [], 9999), t); if (L.step(st, t).alert) alertAt = t; }
+  assert.ok(alertAt);
+  // 예고 5초째에 마우스를 움직임 → 취소되고 실행되지 않음
+  let fired = null, cancelled = null;
+  for (let i = 1; i <= 40; i++, t++) {
+    u = i >= 5 ? i - 5 : 9999;
+    L.ingest(st, smp(st._cpu, [], u), t);
+    const r = L.step(st, t);
+    if (r.fire) fired = r.fire;
+    if (r.cancelled) cancelled = r.cancelled;
+  }
+  assert.equal(fired, null);
+  assert.equal(cancelled, 'auto');
+  // 손을 뗀 채로 1분(+예고 30초)이 지나면 다시 실행
+  for (let i = 0; i < 120 && !fired; i++, t++) {
+    u++;
+    L.ingest(st, smp(st._cpu, [], u), t);
+    const r = L.step(st, t);
+    if (r.fire) fired = r.fire;
+  }
+  assert.equal(fired, 'sleep');
+});
+
+test('manualPendingIsNotCancelledByInput', () => {
+  const st = L.createState(base());
+  L.ingest(st, smp(0, [], 0), 1000);
+  L.startPending(st, 'sleep', 5, 1000);
+  let fired = null;
+  for (let t = 1001; t <= 1006; t++) { L.ingest(st, smp(0, [], 0), t); const r = L.step(st, t); if (r.fire) fired = r.fire; }
+  assert.equal(fired, 'sleep');
+});
+
+// ---------------------------------------------------------------- 윈도우에서 옮겨 온 규칙
+const noAi = (userIdleSec, cpuPct = 5, netBytes = 0) => ({ procs: [], userIdleSec, netBytes, memTotal: 16e9, memUsed: 8e9, cpuPct });
+
+test('awayFiresWhenNobodyUsesMac', () => {
+  const st = L.createState(base({ auto: false, away: true, awayMin: 30, awayAction: 2 }));
+  let alert = null, fired = null;
+  for (let t = 0; t <= 1800 + 40; t += 1) {
+    L.ingest(st, noAi(t), 5000 + t);
+    const r = L.step(st, 5000 + t);
+    if (r.alert && alert == null) { alert = t; assert.equal(r.push.reason, 'away'); }
+    if (r.fire) fired = r.fire;
+  }
+  assert.equal(alert, 1800);
+  assert.equal(fired, 'sleep');
+});
+
+test('awayWaitsWhileBusyCpu', () => {
+  const st = L.createState(base({ auto: false, away: true, awayMin: 30 }));
+  let alert = false;
+  for (let t = 0; t <= 2400; t++) { L.ingest(st, noAi(t, 60), 5000 + t); if (L.step(st, 5000 + t).alert) alert = true; }
+  assert.equal(alert, false);
+  assert.equal(st.awayBusy, 'cpu');
+});
+
+test('quietHoursBlockAutoAndAway', () => {
+  const d = new Date(2026, 10, 28, 12, 0, 0).getTime() / 1000;      // 낮 12시
+  const st = L.createState(base({ auto: false, away: true, awayMin: 5, quiet: true, quietFrom: 540, quietTo: 1080 }));
+  let alert = false;
+  for (let t = 0; t <= 600; t++) { L.ingest(st, noAi(t), d + t); if (L.step(st, d + t).alert) alert = true; }
+  assert.equal(alert, false);
+  assert.equal(st.quietNow, true);
+  // 밤 사이를 넘는 구간 (22:00~07:00)
+  assert.equal(L.quietTime({ quiet: true, quietFrom: 1320, quietTo: 420 }, new Date(2026, 10, 28, 23, 30).getTime() / 1000), true);
+  assert.equal(L.quietTime({ quiet: true, quietFrom: 1320, quietTo: 420 }, new Date(2026, 10, 28, 8, 0).getTime() / 1000), false);
+});
+
+test('deadlineWaitsForUserThenFiresOnce', () => {
+  const at = new Date(2026, 10, 28, 2, 0, 0).getTime() / 1000;        // 02:00
+  const st = L.createState(base({ auto: false, deadline: true, deadlineMin: 120, deadlineAction: 3 }));
+  let alerts = 0, fired = null, t = at - 10;
+  for (; t < at + 60; t++) { L.ingest(st, noAi(1), t); if (L.step(st, t).alert) alerts++; }   // 아직 쓰는 중
+  assert.equal(alerts, 0);
+  assert.equal(st.deadlineUser, true);
+  let u = 0;
+  for (; t < at + 600; t++) {
+    L.ingest(st, noAi(u++), t);
+    const r = L.step(st, t);
+    if (r.alert) { alerts++; assert.equal(st.pending.total, 60); }
+    if (r.fire) fired = r.fire;
+  }
+  assert.equal(alerts, 1);
+  assert.equal(fired, 'shutdown');
+});
+
+test('deadlineWaitsForAi', () => {
+  const at = new Date(2026, 10, 28, 2, 0, 0).getTime() / 1000;
+  const st = L.createState(base({ auto: false, deadline: true, deadlineMin: 120, deadlineWait: true }));
+  let cpu = 0, alert = false;
+  for (let t = at - 20; t < at + 300; t++) { cpu += 0.5; L.ingest(st, smp(cpu, [], 9999), t); if (L.step(st, t).alert) alert = true; }
+  assert.equal(alert, false);
+  assert.equal(st.deadlineWaiting, true);
+});
+
+test('downloadHoldsAwakeAndDelaysAuto', () => {
+  const st = L.createState(base({ net: true, netTh: 1, graceSec: 30, idleMin: 1 }));
+  run(st, 1000, 5, 0.5);
+  let bytes = 0, alert = false, hold = false;
+  for (let t = 1005; t < 1300; t++) {
+    bytes += 5 * 1048576;                       // 5 MB/s 내려받는 중
+    const s = smp(st._cpu, [], 9999); s.netBytes = bytes;
+    L.ingest(st, s, t);
+    const r = L.step(st, t);
+    if (r.alert) alert = true;
+    hold = r.hold;
+  }
+  assert.equal(alert, false);
+  assert.equal(hold, true);
+  assert.equal(st.netBusy, true);
+});
+
+test('lockWhenAwayWhileHolding', () => {
+  const st = L.createState(base({ lock: true, lockMin: 5, lockScreen: true }));
+  L.setForce(st, 60, 1000);
+  let locks = 0;
+  for (let t = 0; t <= 700; t++) { L.ingest(st, noAi(t), 1000 + t); const r = L.step(st, 1000 + t); if (r.lock) { locks++; assert.equal(r.lockScreen, true); } }
+  assert.equal(locks, 1);
+});
