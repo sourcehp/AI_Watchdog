@@ -39,9 +39,12 @@ print($total+s)")
 
 measure() {   # $1 = 상황 이름
   local c0 c1
+  ps -o pid,time,command -p $APID $WCS
   c0=$(cpu_of $APID $WCS)
-  sudo powermetrics --samplers tasks --show-process-wakeups -i $((SEC*1000)) -n 1 > "$OUT/$NAME-$1-pm.txt" 2>/dev/null
+  sudo powermetrics --samplers tasks -i $((SEC*1000)) -n 1 > "$OUT/$NAME-$1-pm.txt" 2>"$OUT/$NAME-$1-pm.err"
+  head -3 "$OUT/$NAME-$1-pm.err"
   c1=$(cpu_of $APID $WCS)
+  ps -o pid,time,command -p $APID $WCS
   local wak
   wak=$(python3 - "$OUT/$NAME-$1-pm.txt" "$APID" $WCS <<'P'
 import sys,re
@@ -66,7 +69,7 @@ for line in open(path, errors='ignore'):
 print(f"{tot_i:.2f} {tot_w:.2f}")
 P
 )
-  grep -E "^Name|AIWatchdog|WebContent" "$OUT/$NAME-$1-pm.txt" | head -8
+  grep -E "^Name|AIWatchdog|WebContent|ALL_TASKS" "$OUT/$NAME-$1-pm.txt" | head -8; wc -l "$OUT/$NAME-$1-pm.txt"
   echo "$NAME $1 cpu_sec=$(python3 -c "print(round($c1-$c0,3))") window_sec=$SEC intr_wakeups_per_sec=$(echo $wak | cut -d' ' -f1) pkg_idle_wakeups_per_sec=$(echo $wak | cut -d' ' -f2)" | tee -a "$OUT/summary.txt"
 }
 
@@ -77,4 +80,4 @@ sleep 20
 measure busy
 kill $FAKE 2>/dev/null
 pkill -f "$APP/Contents/MacOS/AIWatchdog"
-cp "$SUP/debug.log" "$OUT/$NAME-debug.log" 2>/dev/null || true
+echo "--- $NAME debug.log"; tail -15 "$SUP/debug.log" 2>/dev/null; rm -f "$SUP/debug.log"
