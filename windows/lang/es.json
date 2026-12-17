@@ -210,6 +210,8 @@
   "tg.err.chat": "No se encontró el chat. Envía /start a tu bot y vuelve a pulsar Buscar.",
   "tg.err.blocked": "El bot no puede escribirte. Envíale /start en Telegram y desbloquéalo si lo bloqueaste.",
   "tg.err.network": "No se pudo conectar con Telegram. Puede estar bloqueado en redes de trabajo o centros educativos.",
-  "tg.detail": "Detalles: {0}"
+  "tg.detail": "Detalles: {0}",
+  "agent.ai": "IA trabajando",
+  "agent.aiN": "IA trabajando ({0} chats)"
  }
 }

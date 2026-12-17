@@ -1,0 +1,46 @@
+# 전후 자원 사용량 비교: main(예전) 과 이 브랜치(새) 를 같은 서버에서 차례로 돌려 잼
+name: Resource benchmark
+
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['mac/**', 'windows/**', 'bench/**', '.github/workflows/bench.yml']
+  workflow_dispatch:
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: 판정 로직 테스트
+        working-directory: mac
+        run: node --test test/*.test.mjs
+      - name: 새 판 빌드
+        working-directory: mac
+        run: ./build.sh && cp -R "build/AI Watchdog.app" "/tmp/New AI Watchdog.app"
+      - name: 예전 판(main) 빌드
+        run: |
+          git worktree add /tmp/old origin/main
+          cd /tmp/old/mac && ./build.sh && cp -R "build/AI Watchdog.app" "/tmp/Old AI Watchdog.app"
+      - name: 측정 (각 상황 120초)
+        run: |
+          bench/mac-bench.sh "/tmp/Old AI Watchdog.app" old 120
+          bench/mac-bench.sh "/tmp/New AI Watchdog.app" new 120
+          echo "------ summary"; cat bench-out/summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mac-bench, path: bench-out }
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: 측정 (각 상황 120초)
+        if: hashFiles('windows/AIWatchdog.ps1') != ''
+        shell: powershell
+        run: bench/win-bench.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: win-bench, path: bench-out }

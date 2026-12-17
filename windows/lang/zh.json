@@ -210,6 +210,8 @@
   "tg.err.chat": "找不到该聊天。请向机器人发送 /start，然后再点击“查找”。",
   "tg.err.blocked": "机器人无法给你发消息。请在 Telegram 中向机器人发送 /start；若已屏蔽，请解除屏蔽。",
   "tg.err.network": "无法连接 Telegram 服务器。公司或学校网络可能屏蔽了 Telegram。",
-  "tg.detail": "详细信息：{0}"
+  "tg.detail": "详细信息：{0}",
+  "agent.ai": "AI 工作中",
+  "agent.aiN": "AI 工作中（{0} 个对话）"
  }
 }

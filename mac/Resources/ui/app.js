@@ -17,7 +17,12 @@ const PRESETS = [
   { id: 'python', label: 'Python', names: 'python3, python', mode: 'alive' },
 ];
 const DEFAULTS = { version: 1, lang: null, theme: 'system', cpuTh: 5, graceSec: 120, idleMin: 10, action: 2,
-  auto: false, awake: true, display: false, userIdle: true, notify: true, meters: true, startup: false };
+  auto: false, awake: true, display: false, notify: true, meters: true, startup: false,
+  // 윈도우와 같은 규칙 (이름·기본값도 윈도우 설정 파일과 같음)
+  net: true, netTh: 1, away: true, awayMin: 30, awayAction: 2,
+  deadline: false, deadlineMin: 120, deadlineAction: 3, deadlineWait: true,
+  quiet: false, quietFrom: 540, quietTo: 1080, lock: false, lockMin: 5, lockScreen: true,
+  push: false, pushProvider: 'telegram', pushTopic: '', pushServer: 'https://ntfy.sh', tgChat: '' };
 // 팬: mode = 화면에서 고르는 중인 것, live = 적용된 것 (적용을 눌러야 바뀜)
 const FAN_CURVE = [{ t: 45, p: 0 }, { t: 65, p: 20 }, { t: 80, p: 55 }, { t: 92, p: 100 }];
 const FAN_DEFAULTS = { mode: 'auto', sync: true, pct: [35, 35], curve: FAN_CURVE, live: { mode: 'auto' } };
@@ -77,6 +82,14 @@ function buildSettings(saved) {
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || lo));
   s.cpuTh = clamp(s.cpuTh, 0.5, 50); s.graceSec = clamp(s.graceSec, 30, 1800); s.idleMin = clamp(s.idleMin, 1, 240);
   if (![1, 2, 3].includes(s.action)) s.action = 2;
+  s.netTh = clamp(s.netTh, 0.5, 50); s.awayMin = clamp(s.awayMin, 5, 240); s.lockMin = clamp(s.lockMin, 1, 60);
+  if (![2, 3].includes(s.awayAction)) s.awayAction = 2;
+  if (![2, 3].includes(s.deadlineAction)) s.deadlineAction = s.deadlineAction === 4 ? 2 : 3;
+  const wrap = v => ((Math.round(Number(v) || 0) % 1440) + 1440) % 1440;
+  s.deadlineMin = wrap(s.deadlineMin); s.quietFrom = wrap(s.quietFrom); s.quietTo = wrap(s.quietTo);
+  if (!['telegram', 'ntfy'].includes(s.pushProvider)) s.pushProvider = 'telegram';
+  if (!s.pushTopic) s.pushTopic = 'aiwatchdog-' + Array.from({ length: 8 }, () => 'abcdefghijkmnpqrstuvwxyz23456789'[Math.floor(Math.random() * 32)]).join('');
+  delete s.userIdle;          // 끌 수 없게 바뀜: 키보드·마우스를 쓰는 중이면 항상 미룸
   const f = Object.assign({}, FAN_DEFAULTS, s.fan || {});
   if (!['auto', 'fixed', 'curve'].includes(f.mode)) f.mode = 'auto';
   f.pct = [0, 1].map(i => clamp((f.pct || [])[i] ?? 35, 0, 100));
@@ -102,7 +115,30 @@ function save() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => native({ cmd: 'save', settings: S }), 400);
 }
-function changed() { save(); sync(); render(); }
+function changed() { save(); sync(); render(); sendWatch(); pace(); }
+// Swift 에 감시할 이름을 알려 줌 → Swift 는 그 프로그램과 하위 프로세스만 보냄 (매번 전체 목록을 넘기지 않음)
+let watchSent = '';
+function sendWatch() {
+  const names = [...new Set(S.targets.filter(t => t.enabled).flatMap(t => L.splitNames(t.names)))].sort();
+  const key = names.join(',');
+  if (key === watchSent) return;
+  watchSent = key; native({ cmd: 'watch', names });
+}
+// 측정 주기: 창이 보이거나 곧 실행할 동작이 있으면 1초, 일하는 중·세는 중이면 5초, 아무 일 없으면 15초.
+// hw = 팬 커브 때문에 온도가 필요, net = 다운로드 규칙 때문에 네트워크 바이트가 필요
+let paceSent = '', visible = true;
+function pace() {
+  if (!st) return;
+  const now = clock(), mode = L.view(st, now).mode;
+  const fanLive = fanReady() && hw.fans.length && S.fan.live.mode !== 'auto';
+  let sec = 15;
+  if (st.pending) sec = 1;
+  else if (['working', 'countdown', 'away', 'download', 'force'].includes(mode) || st.deadlineWaiting) sec = 5;
+  if (fanLive) sec = Math.min(sec, 5);
+  const p = { cmd: 'pace', sec, hw: !!(fanLive && S.fan.live.mode === 'curve'), net: !!S.net };
+  const key = JSON.stringify(p);
+  if (key !== paceSent) { paceSent = key; native(p); }
+}
 
 // ---------------------------------------------------------------- 언어·테마
 function applyLang(code) {
@@ -224,7 +260,12 @@ function addPicked() {
 }
 
 // ---------------------------------------------------------------- 컨트롤 값
+const dayStep = (v, d) => (v + d * 30 + 1440) % 1440;
 const STEP = {
+  netTh: (v, d) => Math.min(50, Math.max(0.5, v + d * 0.5)),
+  awayMin: (v, d) => Math.min(240, Math.max(5, v + d * 5)),
+  lockMin: (v, d) => Math.min(60, Math.max(1, v + d * (d < 0 ? (v > 5 ? 5 : 1) : (v >= 5 ? 5 : 1)))),
+  deadlineMin: dayStep, quietFrom: dayStep, quietTo: dayStep,
   idleMin: (v, d) => Math.min(240, Math.max(1, v + d * (d < 0 ? (v > 10 ? 5 : 1) : (v >= 10 ? 5 : 1)))),
   cpuTh: (v, d) => Math.min(50, Math.max(0.5, v + d * 0.5)),
   graceSec: (v, d) => Math.min(1800, Math.max(30, v + d * 30)),
@@ -241,6 +282,28 @@ function sync() {
   $('#swDisplay').classList.toggle('dim', !S.awake);
   $('#meters').hidden = !S.meters;
   $('#pmWakeOff').disabled = !(st && clock() < st.forceUntil);
+  // 윈도우에서 옮겨 온 규칙
+  $('#netThVal').textContent = I.fmt('{0:0.#} MB/s', S.netTh);
+  $('#awayVal').textContent = F('unit.min', S.awayMin);
+  $('#lockVal').textContent = F('unit.min', S.lockMin);
+  $('#deadlineVal').textContent = fmtHM(S.deadlineMin);
+  $('#quietFromVal').textContent = fmtHM(S.quietFrom); $('#quietToVal').textContent = fmtHM(S.quietTo);
+  $('#awayHint').textContent = F('away.hint', S.awayMin, actPhrase(S.awayAction));
+  [['#pNet', 'net'], ['#pAway', 'away'], ['#pDeadline', 'deadline'], ['#pQuiet', 'quiet'], ['#pLock', 'lock'], ['#pPush', 'push']]
+    .forEach(([id, k]) => $(id).classList.toggle('dim', !S[k]));
+  $$('[data-seg]').forEach(g => g.querySelectorAll('button').forEach(b => b.classList.toggle('on', String(S[g.dataset.seg]) === b.dataset.v)));
+  $('#pTg').hidden = S.pushProvider !== 'telegram'; $('#pNtfy').hidden = S.pushProvider === 'telegram';
+  const off = T('hero.off'), chip = {
+    awake: S.awake && T('chip.on.awake'), net: S.net && I.fmt('{0:0.#} MB/s', S.netTh), away: S.away && F('chip.after', S.awayMin),
+    deadline: S.deadline && fmtHM(S.deadlineMin), lock: S.lock && F('chip.after', S.lockMin),
+    push: S.push && (S.pushProvider === 'telegram' ? 'Telegram' : 'ntfy') };
+  $$('[data-chip]').forEach(b => { const k = b.dataset.chip; b.classList.toggle('on', !!S[k]); b.setAttribute('aria-pressed', String(!!S[k])); b.querySelector('small').textContent = chip[k] || off; });
+  if (document.activeElement !== $('#pushTopic')) $('#pushTopic').value = S.pushTopic;
+  if (document.activeElement !== $('#pushServer')) $('#pushServer').value = S.pushServer;
+  if (document.activeElement !== $('#tgChat')) $('#tgChat').value = S.tgChat;
+}
+function fmtHM(min) {
+  return new Date(2000, 0, 1, Math.floor(min / 60), min % 60).toLocaleTimeString(culture, { hour: 'numeric', minute: '2-digit' });
 }
 
 // ---------------------------------------------------------------- 그리기
@@ -299,15 +362,30 @@ function render() {
       state = 'Moon';
       ring(st.autoRemain / st.autoLimit, 'moon');
       hero(fmtClock(st.autoRemain), 44, F('hero.until', actWord(S.action)), T('hero.done'),
-        st.userBusy ? T('hero.waitUser') : F('hero.leave', actPhrase(S.action)));
+        st.netBusy ? T('hero.waitNet') : st.userBusy ? T('hero.waitUser') : F('hero.leave', actPhrase(S.action)));
+      break;
+    case 'away':
+      state = 'Moon';
+      ring(st.awayRemain / st.awayLimit, 'moon');
+      hero(fmtClock(st.awayRemain), 44, F('hero.until', actWord(S.awayAction)), T('hero.idleUser'), F('hero.leave', actPhrase(S.awayAction)));
+      break;
+    case 'download':
+      state = 'Lamp'; ring(1, 'lamp');
+      hero(I.fmt('{0:0.0}', st.netRate / 1048576), 44, 'MB/s', T('hero.download'), T('hero.downloadDesc'));
       break;
     case 'none': ring(0, 'off'); hero(T('hero.none'), 30, '', T('hero.noTargets'), T('hero.noTargetsDesc')); break;
     case 'off': ring(0, 'off'); hero(T('hero.off'), 30, '', T('hero.offTitle'), T('hero.offDesc')); break;
     default:
       state = 'Moon'; ring(0, 'moon');
-      hero(T('hero.idle'), 30, '', T('hero.resting'), S.auto ? T('rest.auto.' + S.action) : T('rest.windows'));
+      hero(T('hero.idle'), 30, '', T('hero.resting'),
+        st.quietNow ? F('rest.quiet', fmtHM(S.quietFrom), fmtHM(S.quietTo))
+        : st.awayBusy === 'cpu' ? F('rest.busy', st.cpuPct || 0)
+        : S.auto ? T('rest.auto.' + S.action)
+        : S.away ? F('notice.away', S.awayMin, actPhrase(S.awayAction)) : T('rest.windows'));
   }
   $('#glow').classList.toggle('on', glow);
+  sendStatus(state);
+  if (!visible) return;          // 창이 숨어 있으면 나머지는 그리지 않음 (메뉴 막대 아이콘만 갱신)
 
   // 사용량
   if (S.meters) {
@@ -338,17 +416,20 @@ function render() {
       let f = v.idle > 86400 ? T('foot.never') : F('foot.last', fmtSpan(v.idle));
       const today = todayTotal(now);
       if (today >= 60) f += '\n' + F('foot.today', fmtDur(today));
+      if (S.deadline) f += '\n' + (st.deadlineWaiting ? F('foot.deadlineWait', actPhrase(S.deadlineAction)) : F('foot.deadline', fmtHM(S.deadlineMin), actWord(S.deadlineAction)));
       foot.textContent = f;
     }
   }
 
+  $('#pmWakeOff').disabled = !(now < st.forceUntil);
+}
+function sendStatus(state) {
   const tip = ('AI Watchdog: ' + $('#stTitle').textContent);
   if (state + tip !== lastStatus) {
     lastStatus = state + tip;
     const why = S.targets.filter(t => t.enabled && st.t[t.id]).map(t => `${t.id}:${st.t[t.id].status} ${st.t[t.id].why || ''}`.trim()).join(' | ');
     native({ cmd: 'status', state, tip, why });   // why 는 debug.log 진단용
   }
-  $('#pmWakeOff').disabled = !(now < st.forceUntil);
 }
 
 // ---------------------------------------------------------------- 1초마다
@@ -356,6 +437,10 @@ function tick(sample) {
   if (!st) return;
   const now = clock();
   if (sample.wake) { L.resetBaseline(st); lastHold = null; }   // 깨어나면 깨워 두기를 다시 요청
+  if (sample.vis !== undefined) {
+    const was = visible; visible = !!sample.vis;
+    if (visible && !was) { sync(); showView(view); }                 // 다시 보일 때 한 번 전부 그림
+  }
   if (sample.gpuPct !== 'skip') {                                 // 'skip' = 창이 숨어 있어 사용량을 안 잼
     if (sample.gpuPct == null) gpuOk = false; else { gpuOk = true; st.gpuPct = sample.gpuPct; st.gpuName = sample.gpuName; }
   }
@@ -370,10 +455,18 @@ function advance(now) {
     lastHold = r.hold; st._disp = S.display;
     native({ cmd: 'hold', on: r.hold, display: !!S.display });
   }
-  if (r.alert) { showView('main'); render(); native({ cmd: 'show', alert: true }); }
+  if (r.cancelled) native({ cmd: 'show', alert: false });           // 키보드·마우스를 만져서 예고가 저절로 취소됨
+  if (r.alert) { visible = true; showView('main'); render(); native({ cmd: 'show', alert: true }); }
+  if (r.push) sendPush('AI Watchdog', F('push.pending', T('push.reason.' + r.push.reason), r.push.sec, actPhrase(KIND_N[r.push.kind])));
   if (r.fire) native({ cmd: 'act', kind: r.fire });
+  if (r.lock) native({ cmd: 'lock', screen: r.lockScreen });
   if (r.finished) finished(r.finished);
   render();
+  pace();
+}
+function sendPush(title, body, test) {
+  if (!S.push && !test) return;
+  native({ cmd: 'push', test: !!test, provider: S.pushProvider, title, body, topic: S.pushTopic.trim(), server: S.pushServer.trim() || 'https://ntfy.sh', chat: S.tgChat.trim() });
 }
 function finished(f) {
   native({ cmd: 'log', start: f.start, end: f.end, sec: Math.round(f.sec), programs: f.programs });
@@ -382,7 +475,9 @@ function finished(f) {
   const head = f.programs ? F('notice.done', subject(f.programs)) : T('hero.done');
   let body = F('notice.worked', fmtDur(f.sec));
   if (S.auto) body += ' ' + F('notice.auto', S.idleMin, actPhrase(S.action));
+  else if (S.away) body += ' ' + F('notice.away', S.awayMin, actPhrase(S.awayAction));
   native({ cmd: 'notify', title: head, body });
+  sendPush(head, body);
 }
 
 // ---------------------------------------------------------------- 이벤트
@@ -416,6 +511,19 @@ function wire() {
     changed();
   });
   $$('#themeSeg button').forEach(b => b.onclick = () => { S.theme = b.dataset.theme; applyTheme(); changed(); });
+  $$('[data-chip]').forEach(b => b.onclick = () => { const k = b.dataset.chip; S[k] = !S[k]; if (k === 'deadline') st.deadlineFired = null; changed(); });
+  $$('[data-seg]').forEach(g => g.querySelectorAll('button').forEach(b => b.onclick = () => {
+    const k = g.dataset.seg; S[k] = k === 'pushProvider' ? b.dataset.v : +b.dataset.v; changed();
+  }));
+  const text = (id, k) => { $(id).oninput = () => { S[k] = $(id).value; save(); }; $(id).onchange = () => { S[k] = $(id).value.trim(); changed(); }; };
+  text('#pushTopic', 'pushTopic'); text('#pushServer', 'pushServer'); text('#tgChat', 'tgChat');
+  $('#tgToken').onchange = () => {   // 토큰은 설정 파일이 아니라 macOS 키체인에 저장
+    let tok = $('#tgToken').value.replace(/\s/g, '').replace(/^["']|["']$/g, '');
+    if (/^bot\d+:/.test(tok)) tok = tok.slice(3);
+    native({ cmd: 'tgToken', token: tok }); $('#tgToken').value = ''; $('#tgToken').placeholder = tok ? '••••••••' : '';
+  };
+  $('#btnTgFind').onclick = () => { pushMsg(T('push.sending')); native({ cmd: 'tgFind' }); };
+  $('#btnPushTest').onclick = () => { pushMsg(T('push.sending')); sendPush('AI Watchdog', T('push.test'), true); };
   $('#langSel').onchange = e => { applyLang(e.target.value); save(); };
   $('#btnPick').onclick = () => {
     const p = $('#picker');
@@ -433,7 +541,21 @@ function wire() {
   new ResizeObserver(() => native({ cmd: 'size', h: Math.ceil($('#card').getBoundingClientRect().height) })).observe($('#card'));
 }
 function setForce(min) { const now = clock(); L.setForce(st, min, now); sync(); advance(now); }
-function cancel() { L.cancelPending(st); native({ cmd: 'show', alert: false }); render(); }
+function cancel() { L.cancelPending(st); native({ cmd: 'show', alert: false }); render(); pace(); }
+function pushMsg(t) { const el = $('#pushMsg'); el.textContent = t; }
+// Swift 가 보낸 텔레그램·ntfy 결과 → 사람에게 보여 줄 말
+function pushHint(r, forFind) {
+  if (r.ok) return forFind ? F('tg.found', r.who || r.chat) : T('push.sent');
+  if (r.need === 'token') return T('tg.needToken');
+  if (r.noMessage) return T('tg.noMessage');
+  if (r.provider !== 'telegram') return T('push.failed');
+  const code = r.code || 0, low = String(r.text || '').toLowerCase();
+  if (code === 401 || code === 404) return T('tg.err.token');
+  if (low.includes('chat not found')) return T('tg.err.chat');
+  if (code === 403 || /blocked|initiate/.test(low)) return T('tg.err.blocked');
+  if (code === 0) return T('tg.err.network') + '\n' + F('tg.detail', r.text || '');
+  return T(forFind ? 'tg.findFailed' : 'push.failedTg') + '\n' + F('tg.detail', `${code} ${r.text || ''}`);
+}
 
 // ---------------------------------------------------------------- 하드웨어 값 (매초)
 const fmtBytes = b => b >= 1e9 ? I.fmt('{0:0.#} GB', b / 1e9) : I.fmt('{0:0} MB', Math.max(0, b) / 1e6);
@@ -859,6 +981,13 @@ window.AW = {
     if (data.error) { lastErr = data.error; errAt = clock() + 10; }
     applyTheme(); wire(); applyLang(code); showView('main'); render();
     if (!data.settings) save();
+    if (data.tgToken) $('#tgToken').placeholder = '••••••••';
+    sendWatch(); pace();
+  },
+  push(r) { if (r && r.test) pushMsg(pushHint(r, false)); },
+  tgFound(r) {
+    if (r && r.ok && r.chat) { S.tgChat = String(r.chat); changed(); }
+    pushMsg(pushHint(r || {}, true));
   },
   tick(sample) { tick(sample); },
   procList(list) { procAll = (list || []).slice().sort((a, b) => (a.label || a.name).localeCompare(b.label || b.name)); fillProcs(); },

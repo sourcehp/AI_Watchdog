@@ -28,6 +28,19 @@ final class Power {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { Self.run("/usr/bin/pmset", ["displaysleepnow"]) }
     }
 
+    /// 화면 잠금 (macOS 의 "화면 잠금" 메뉴와 같은 동작). 잠근 뒤 화면도 끌 수 있음.
+    func lockScreen(thenScreenOff: Bool) {
+        typealias Fn = @convention(c) () -> Int32
+        if let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+           let sym = dlsym(h, "SACLockScreenImmediate") {
+            _ = unsafeBitCast(sym, to: Fn.self)()
+            if thenScreenOff { screenOff() }
+        } else {
+            // 잠금 함수를 못 찾으면 화면을 끔 (잠자기 후 암호 요구 설정이면 잠김)
+            screenOff()
+        }
+    }
+
     func sleepNow() {
         release()
         Self.run("/usr/bin/pmset", ["sleepnow"])

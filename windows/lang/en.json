@@ -210,6 +210,8 @@
   "tg.err.chat": "Chat not found. Send /start to your bot, then press Find again.",
   "tg.err.blocked": "The bot cannot message you. Send /start to the bot in Telegram, and unblock it if you blocked it.",
   "tg.err.network": "Could not reach the Telegram server. Telegram may be blocked on work or school networks.",
-  "tg.detail": "Details: {0}"
+  "tg.detail": "Details: {0}",
+  "agent.ai": "AI working",
+  "agent.aiN": "AI working ({0} chats)"
  }
 }

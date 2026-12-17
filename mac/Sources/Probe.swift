@@ -52,10 +52,76 @@ enum Probe {
         return out
     }
 
-    /// 키보드·마우스 입력이 없었던 시간(초)
+    /// 키보드·마우스 입력이 없었던 시간(초).
+    /// 하드웨어 입력 시간(IOHIDSystem 의 HIDIdleTime)과 세션 입력 시간 중 짧은 쪽 → 어느 쪽에서든 쓰는 중이면 "쓰는 중"
     static func userIdleSeconds() -> Double {
-        guard let any = CGEventType(rawValue: UInt32.max) else { return 0 }
-        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
+        var best = Double.greatestFiniteMagnitude
+        if let any = CGEventType(rawValue: UInt32.max) {
+            let s = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
+            if s.isFinite, s >= 0 { best = s }
+        }
+        if let h = hidIdleSeconds() { best = min(best, h) }
+        return best == .greatestFiniteMagnitude ? 0 : best
+    }
+
+    private static func hidIdleSeconds() -> Double? {
+        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
+        guard svc != 0 else { return nil }
+        defer { IOObjectRelease(svc) }
+        guard let v = IORegistryEntryCreateCFProperty(svc, "HIDIdleTime" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber else { return nil }
+        return v.doubleValue / 1e9
+    }
+
+    /// 감시할 프로그램(names)과 그 하위 프로세스만 CPU·메모리를 읽음.
+    /// 전체 목록은 가벼운 정보(부모·이름)만 훑고, 무거운 작업 정보(task info)는 해당 프로세스에만 읽음.
+    /// names 가 비면 아무것도 안 읽음.
+    static func watched(_ names: [String]) -> [ProcInfo] {
+        guard !names.isEmpty else { return [] }
+        let estimate = proc_listallpids(nil, 0)
+        guard estimate > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(estimate) + 128)
+        let n = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        guard n > 0 else { return [] }
+        let uid = getuid()
+        var short = proc_bsdshortinfo()
+        let shortSize = Int32(MemoryLayout<proc_bsdshortinfo>.size)
+        var parent: [pid_t: pid_t] = [:], kids: [pid_t: [pid_t]] = [:], roots: [pid_t] = []
+        var nameOf: [pid_t: String] = [:]
+        parent.reserveCapacity(Int(n))
+        for pid in pids.prefix(Int(n)) where pid > 0 {
+            guard proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &short, shortSize) == shortSize, short.pbsi_uid == uid else { continue }
+            let ppid = pid_t(short.pbsi_ppid)
+            parent[pid] = ppid
+            kids[ppid, default: []].append(pid)
+            var name = cString(short.pbsi_comm)
+            if name.count >= 15 { name = fullName(pid) ?? name }    // comm 은 16자에서 잘림 → 긴 이름만 다시 읽음
+            let low = name.lowercased()
+            if names.contains(where: { low == $0 || low.hasPrefix($0 + " helper") }) { roots.append(pid); nameOf[pid] = name }
+        }
+        // 감시 대상 아래로 내려가며 모음
+        var seen = Set(roots), queue = roots, i = 0
+        while i < queue.count {
+            for c in kids[queue[i]] ?? [] where seen.insert(c).inserted { queue.append(c) }
+            i += 1
+        }
+        var task = proc_taskinfo()
+        let taskSize = Int32(MemoryLayout<proc_taskinfo>.size)
+        var out: [ProcInfo] = []
+        out.reserveCapacity(queue.count)
+        for pid in queue {
+            guard proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, taskSize) == taskSize else { continue }
+            let name = nameOf[pid] ?? fullName(pid) ?? ""
+            let ticks = Double(task.pti_total_user) + Double(task.pti_total_system)
+            out.append(ProcInfo(pid: pid, ppid: parent[pid] ?? 0, name: name,
+                                cpuSec: ticks * nanosPerTick / 1e9, mem: Double(task.pti_resident_size)))
+        }
+        return out
+    }
+
+    private static func fullName(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 2 * Int(MAXCOMLEN) + 1)
+        guard proc_name(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+        return String(cString: buf)
     }
 
     // 전체 CPU 사용률: 직전 호출과의 틱 차이

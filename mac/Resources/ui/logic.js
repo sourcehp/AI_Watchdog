@@ -59,7 +59,9 @@
       forceUntil: NEVER, forceTotal: 3600,
       pending: null, autoRemain: -1, autoLimit: 600, userBusy: false,
       userIdleSec: 0, cpuPct: null, memTotal: 0, memUsed: 0,
-      netRate: 0, prevNet: -1, prevNetT: 0, now: 0,
+      netRate: 0, prevNet: -1, prevNetT: 0, now: 0, lastNet: NEVER, netBusy: false,
+      awayRemain: -1, awayLimit: 1800, awayBusy: '', quietNow: false,
+      deadlineFired: null, deadlineWaiting: false, deadlineUser: false, lockedThisAway: false, holding: false,
     };
   }
 
@@ -82,6 +84,7 @@
     if (s.netBytes != null) {
       if (st.prevNet >= 0 && now > st.prevNetT) st.netRate = Math.max(0, s.netBytes - st.prevNet) / (now - st.prevNetT);
       st.prevNet = s.netBytes; st.prevNetT = now;
+      if (st.netRate >= (st.settings.netTh || 1) * 1048576) st.lastNet = now;
     }
 
     const procs = s.procs || [];
@@ -195,9 +198,37 @@
     if (idleSeconds(st, now) < 2 && idleBefore >= st.settings.graceSec) st.workStart = now;
   }
 
-  // 1초마다 호출. 결과: hold(깨워 둘지), display, fire(지금 실행할 동작), alert(예고 시작), finished(작업 기록)
+  // ---------------------------------------------------------------- 사람이 쓰는 중인지
+  // 키보드·마우스를 쓰는 동안에는 자동 동작(절전·종료·화면 끄기)을 하지 않음. 끌 수 없는 규칙 (2026-11-28 요청).
+  //  - 작업 끝 자동 실행: "AI 가 쉰 시간"과 "사람이 손을 뗀 시간" 중 짧은 쪽으로 셈
+  //  - 예고(빨간 카운트다운) 중에 입력이 생기면 자동으로 취소하고, 손을 떼면 처음부터 다시 셈
+  //  - 매일 끄기도 사람이 DEADLINE_USER 초 동안 손을 뗄 때까지 기다림
+  const DEADLINE_USER = 120;
+  const AWAY_CPU = 25;               // 자리 비움: Mac 이 다른 일로 바쁘면(CPU 25% 이상) 미룸
+  const DEADLINE_SPAN = 4 * 3600;    // 매일 끄기는 그 시각부터 4시간 안에만
+  const userTouchedSince = (st, t) => st.userIdleSec < Math.max(0, st.now - t) - 1.5;
+
+  function localMinutes(now) { const d = new Date(now * 1000); return d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60; }
+  function quietTime(S, now) {
+    if (!S.quiet) return false;
+    const m = localMinutes(now), a = S.quietFrom, b = S.quietTo;
+    if (a === b) return false;
+    return a < b ? m >= a && m < b : m >= a || m < b;
+  }
+  // 가장 최근의 "매일 끄기" 시각 (오늘 그 시각이 지났으면 오늘, 아니면 어제)
+  function deadlineOcc(S, now) {
+    const d = new Date(now * 1000); d.setHours(0, 0, 0, 0);
+    let t = d.getTime() / 1000 + S.deadlineMin * 60;
+    if (t > now) { d.setDate(d.getDate() - 1); t = d.getTime() / 1000 + S.deadlineMin * 60; }
+    return t;
+  }
+  const netBusy = (st, now) => !!st.settings.net && now - st.lastNet < st.settings.graceSec;
+
+  // 매 측정마다 호출. 결과: hold(깨워 둘지), display, fire(지금 실행할 동작), alert(예고 시작), finished(작업 기록),
+  // lock(화면 잠그기), lockScreen(잠근 뒤 화면도 끄기), push(휴대폰 알림 {reason, kind, sec})
   function step(st, now) {
-    const S = st.settings, r = { hold: false, display: !!S.display, fire: null, alert: false, finished: null };
+    const S = st.settings, r = { hold: false, display: !!S.display, fire: null, alert: false, finished: null, lock: false, lockScreen: false, push: null };
+    st.now = now;
     const idle = idleSeconds(st, now);
     const working = st.running && idle < S.graceSec;
 
@@ -212,30 +243,91 @@
     }
     st.wasWorking = working;
 
-    r.hold = forceOn(st, now) || (S.awake && working);
+    st.netBusy = false;
+    const net = netBusy(st, now);
+    r.hold = forceOn(st, now) || (S.awake && working) || net;
+    st.holding = r.hold;
+
+    // 예고 중에 사람이 키보드·마우스를 만지면 자동으로 취소 (직접 누른 "지금 바로"는 제외)
+    if (st.pending && st.pending.why && userTouchedSince(st, st.pending.start)) {
+      const why = st.pending.why;
+      st.pending = null; r.cancelled = why;
+      if (why === 'auto') st.armed = true;            // 손을 떼면 처음부터 다시 셈
+      if (why === 'deadline') st.deadlineFired = null;
+    }
 
     // 작업이 끝나면 자동 실행
-    st.autoRemain = -1; st.userBusy = false;
+    st.autoRemain = -1; st.userBusy = false; st.quietNow = false;
     if (st.running && idle < 10) st.armed = true;
     if (S.auto && st.armed && !st.pending && !forceOn(st, now) && idle >= S.graceSec) {
-      let eff = idle - S.graceSec;
-      if (S.userIdle && st.userIdleSec < eff) { eff = st.userIdleSec; st.userBusy = st.userIdleSec < 30; }
-      st.autoLimit = S.idleMin * 60;
-      st.autoRemain = Math.max(0, st.autoLimit - eff);
-      if (eff >= st.autoLimit) {
-        st.armed = false; st.autoRemain = -1;
-        const kind = kindOf(S.action);
-        if (kind === 'screen') r.fire = 'screen';
-        else { startPending(st, kind, 30, now); r.alert = true; }
+      if (quietTime(S, now)) st.quietNow = true;
+      else {
+        let eff = idle - S.graceSec;
+        if (st.userIdleSec < eff) { eff = st.userIdleSec; st.userBusy = st.userIdleSec < 30; }
+        if (S.net) {
+          const netEff = now - st.lastNet - S.graceSec;
+          if (netEff < eff) { eff = Math.max(0, netEff); st.netBusy = netEff < 0; }
+        }
+        st.autoLimit = S.idleMin * 60;
+        st.autoRemain = Math.max(0, st.autoLimit - eff);
+        if (eff >= st.autoLimit) {
+          st.armed = false; st.autoRemain = -1;
+          const kind = kindOf(S.action);
+          if (kind === 'screen') r.fire = 'screen';
+          else { startPending(st, kind, 30, now, 'auto'); r.alert = true; }
+        }
       }
     }
 
-    if (st.pending && now >= st.pending.until) { r.fire = st.pending.kind; st.pending = null; }
+    // 자리 비움: AI 가 쉬고 사람도 Mac 을 안 쓰면 잠들기 ("작업이 끝나면"과 별개)
+    st.awayRemain = -1; st.awayBusy = '';
+    if (S.away && !st.pending && !forceOn(st, now) && !working && st.autoRemain < 0 && !r.fire) {
+      if (quietTime(S, now)) st.quietNow = true;
+      else if (st.cpuPct != null && st.cpuPct >= AWAY_CPU) st.awayBusy = 'cpu';
+      else if (net) st.awayBusy = 'net';
+      else {
+        st.awayLimit = S.awayMin * 60;
+        st.awayRemain = Math.max(0, st.awayLimit - st.userIdleSec);
+        if (st.userIdleSec >= st.awayLimit) {
+          st.awayRemain = -1;
+          startPending(st, kindOf(S.awayAction), 30, now, 'away'); r.alert = true;
+        }
+      }
+    }
+
+    // 매일 끄기: 정해 둔 시각부터 4시간 안에 한 번
+    st.deadlineWaiting = false; st.deadlineUser = false;
+    if (S.deadline && !st.pending && !forceOn(st, now)) {
+      const occ = deadlineOcc(S, now);
+      if (now - occ < DEADLINE_SPAN && st.deadlineFired !== occ) {
+        if (S.deadlineWait && working) st.deadlineWaiting = true;
+        else if (st.userIdleSec < DEADLINE_USER) { st.deadlineWaiting = true; st.deadlineUser = true; }
+        else {
+          st.deadlineFired = occ;
+          startPending(st, kindOf(S.deadlineAction), 60, now, 'deadline'); r.alert = true;
+        }
+      }
+    }
+
+    // 깨워 두는 동안 자리를 비우면 잠그기
+    if (S.lock) {
+      if (st.userIdleSec < 5) st.lockedThisAway = false;
+      else if (!st.lockedThisAway && r.hold && st.userIdleSec >= S.lockMin * 60) {
+        st.lockedThisAway = true; r.lock = true; r.lockScreen = !!S.lockScreen;
+      }
+    }
+
+    if (r.alert && st.pending) r.push = { reason: st.pending.why, kind: st.pending.kind, sec: st.pending.total };
+    if (st.pending && now >= st.pending.until) {
+      // 마지막 확인: 그사이 손을 댔으면 실행하지 않음 (위에서 이미 취소됨)
+      r.fire = st.pending.kind; st.pending = null;
+    }
     return r;
   }
 
   const kindOf = a => ({ 1: 'screen', 2: 'sleep', 3: 'shutdown' }[a] || 'sleep');
-  function startPending(st, kind, sec, now) { st.pending = { kind, until: now + sec, total: sec }; }
+  // why: 'auto' | 'away' | 'deadline' = 자동(입력이 생기면 취소), 없으면 사람이 직접 누른 것
+  function startPending(st, kind, sec, now, why) { st.pending = { kind, until: now + sec, total: sec, start: now, why: why || '' }; }
   function cancelPending(st) { st.pending = null; }
   function setForce(st, minutes, now) {
     if (minutes <= 0) { st.forceUntil = NEVER; return; }
@@ -250,12 +342,14 @@
     else if (forceOn(st, now)) mode = 'force';
     else if (st.running && idle < S.graceSec) mode = 'working';
     else if (st.autoRemain >= 0) mode = 'countdown';
+    else if (st.awayRemain >= 0 && st.awayLimit - st.awayRemain >= 60) mode = 'away';
+    else if (netBusy(st, now)) mode = 'download';
     else if (enabled(st).length === 0) mode = 'none';
     else if (!st.running) mode = 'off';
     else mode = 'idle';
     return { mode, idle };
   }
 
-  const api = { logWorking, createState, ingest, step, view, idleSeconds, startPending, cancelPending, setForce, resetBaseline, splitNames, matches, kindOf };
+  const api = { logWorking, createState, ingest, step, view, idleSeconds, startPending, cancelPending, setForce, resetBaseline, splitNames, matches, kindOf, quietTime, deadlineOcc, netBusy };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AWLogic = api;
 })(typeof window !== 'undefined' ? window : globalThis);

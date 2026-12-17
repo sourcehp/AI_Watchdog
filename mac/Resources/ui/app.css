@@ -271,3 +271,20 @@ input[type=range]:focus-visible{outline:2px solid var(--moon);outline-offset:3px
 #vTok>.hint{margin-top:12px}
 .tokFoot{margin-top:6px}
 #setFan>.sh{margin-top:22px}
+
+/* 규칙 칩 (윈도우와 같은 6개) */
+.rules-h{margin:22px 22px 0}
+.rules-h svg{width:15px;height:15px;vertical-align:-2px;margin-right:6px}
+#chips{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 22px 0}
+.chip{display:flex;flex-direction:column;align-items:center;gap:2px;padding:8px 2px 7px;border-radius:12px;border:1.5px solid var(--line);background:var(--card);color:var(--muted);font-size:12px}
+.chip svg{width:18px;height:18px}
+.chip b{font-weight:600;font-size:12px;color:var(--muted)}
+.chip small{font-size:11px;line-height:1.2;text-align:center}
+.chip:hover{background:var(--hover)}
+.chip.on.lamp{border-color:var(--lamp);color:var(--lamp)} .chip.on.moon{border-color:var(--moon);color:var(--moon)} .chip.on.ink{border-color:var(--ink);color:var(--ink)}
+.chip.on b{color:var(--ink)}
+.seg.two{grid-template-columns:repeat(2,1fr)}
+.inline{display:flex;gap:8px;align-items:center} .inline .field{flex:1} .inline button{margin-top:6px;white-space:nowrap}
+.steps{white-space:pre-line}
+#vSettings label.hint{display:block;margin-top:8px}
+#deadlineVal,#quietFromVal,#quietToVal{min-width:78px}
