@@ -9,6 +9,8 @@ const near = (a, b, eps = 1e-9) => assert.ok(Math.abs(a - b) < eps, `${a} ≉ ${
 test('priceKnownAndFamilyFallback', () => {
   assert.deepEqual(M.price('claude-opus-5-5'), { in: 4, out: 20, c5: 5, c1: 8, cr: 0.2 });
   assert.equal(M.price('claude-sonnet-5-5').cr, 0.1);
+  assert.deepEqual(M.price('claude-opus-5-6'), { in: 4, out: 20, c5: 5, c1: 8, cr: 0.2 });
+  assert.equal(M.price('claude-sonnet-5-6').cr, 0.1);
   assert.equal(M.price('claude-fable-5-1').in, 10);
   // 모르는 새 버전은 같은 계열의 최신 가격으로
   assert.equal(M.price('claude-opus-9-9').in, 4);

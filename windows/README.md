@@ -16,8 +16,16 @@ PowerShell 5.1 + WPF 스크립트 하나로 돌아갑니다 (설치 없음).
   프로세스 목록은 Toolhelp 스냅숏 한 번으로 훑고, CPU·메모리는 감시 대상 트리에만 읽습니다 (예전: 3초마다 Get-Process 전체 + WMI).
   GPU 카운터·사용량 막대·테마 확인은 창이 보일 때만 (GPU 감시가 켜져 있고 대상이 실행 중일 때 제외).
 
+- **예고 취소** (2026-12-23): 예고 중에 AI 가 다시 일하면 저절로 취소됩니다.
+- **자리 비움**은 사람이 손을 뗀 때와 AI 작업·다운로드가 끝난 때 중 늦은 때부터 셉니다. 최근 3분 안에 CPU 가 25% 를 넘었으면 미룹니다.
+- **영상·화상회의**처럼 다른 앱이 화면을 켜 두는 동안은 손을 대지 않아도 쓰는 중으로 봅니다. ("화면도 켜 두기"로 우리가 화면을 켜 두는 동안은 구분할 수 없어 확인하지 않습니다.)
+- **매일 끄기**는 정한 시각에 켜져 있었을 때만 실행합니다. 그 뒤에 켜거나 깨우면 다음 날부터입니다.
+
 ## 맥에만 있는 것
 시스템·팬·토큰 탭, 앱 안 업데이트.
+
+## 개발
+판정 규칙 시험: `powershell -ExecutionPolicy Bypass -File test\logic.test.ps1` (GitHub 에서는 `.github/workflows/windows-test.yml`)
 
 ## 파일
 - 설정: `%APPDATA%\AIWatchdog.json`, 작업 기록: `sessions.csv`, 오류: `%APPDATA%\AIWatchdog-error.log`, 휴대폰 알림 기록: `%APPDATA%\AIWatchdog-push.log`

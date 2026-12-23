@@ -487,3 +487,79 @@ test('lockWhenAwayWhileHolding', () => {
   for (let t = 0; t <= 700; t++) { L.ingest(st, noAi(t), 1000 + t); const r = L.step(st, 1000 + t); if (r.lock) { locks++; assert.equal(r.lockScreen, true); } }
   assert.equal(locks, 1);
 });
+
+// ---------------------------------------------------------------- 2026-12-23 시뮬레이션에서 나온 문제
+const logTarget = (id, key) => ({ id, label: id, names: id, mode: 'cpu', logs: key, enabled: true });
+// f(초) → {logs, idle, cpu, net, media}. 1초마다 측정하고 일어난 일을 돌려줌
+function simulate(st, key, start, sec, f) {
+  const out = { alert: null, fire: null, cancelled: null, why: null }; let bytes = 0;
+  for (let t = 0; t <= sec && !out.fire; t++) {
+    const x = f(t, st); bytes += (x.net || 0) * 1048576;
+    L.ingest(st, { procs: [{ pid: 10, ppid: 1, name: key, cpuSec: 0, mem: 1 }], userIdleSec: x.idle ?? t, cpuPct: x.cpu ?? 5,
+      netBytes: bytes, media: !!x.media, aiLogs: { [key]: (x.logs || []).map(e => ({ ...e, t: start + e.t })) } }, start + t);
+    const r = L.step(st, start + t);
+    if (r.alert && out.alert == null) { out.alert = t; out.why = st.pending.why; }
+    if (r.cancelled) out.cancelled = t;
+    if (r.fire) out.fire = t;
+  }
+  return out;
+}
+const toolAt = t => ({ t, type: 'assistant', stop: 'tool_use', tool: true });
+const doneAt = t => ({ t, type: 'system', sub: 'turn_duration' });
+const claudeOnly = over => L.createState(base({ targets: [logTarget('claude', 'claude')], ...over }));
+
+test('pendingCancelsWhenAiStartsAgain', () => {
+  for (const [over, why] of [[{ idleMin: 1 }, 'auto'], [{ auto: false, away: true, awayMin: 5 }, 'away']]) {
+    const st = claudeOnly(over); let again = null;
+    const r = simulate(st, 'claude', 1e6, 1500, (t, s) => {
+      if (s.pending && again == null) again = t;
+      return { logs: [t < 100 || again != null ? toolAt(t) : doneAt(100)] };
+    });
+    assert.equal(r.why, why);
+    assert.ok(r.cancelled != null && r.cancelled <= r.alert + 2);
+    assert.equal(r.fire, null);
+  }
+});
+
+test('codexToolCallCountsAsLongAsClaude', () => {
+  const at = 1e6, call = { t: at, type: 'response_item', sub: 'function_call', tool: true };
+  assert.equal(L.logWorking([call], at + 720).working, true);
+  assert.equal(L.logWorking([call], at + 31 * 60).working, false);
+});
+
+test('awayCountsFromTheEndOfAiWork', () => {
+  const st = claudeOnly({ auto: false, away: true, awayMin: 30 });
+  const r = simulate(st, 'claude', 1e6, 7200 + 2000, t => ({ logs: [t < 7200 ? toolAt(t) : doneAt(7200)] }));
+  assert.ok(r.alert >= 7200 + 1800 - 1 && r.alert <= 7200 + 1805, String(r.alert));
+});
+
+test('awayCountsFromTheEndOfForceAwakeAndDownload', () => {
+  const st = claudeOnly({ auto: false, away: true, awayMin: 30 });
+  L.setForce(st, 60, 1e6);
+  const r = simulate(st, 'claude', 1e6, 6000, () => ({}));
+  assert.ok(r.alert >= 5400 && r.alert <= 5405, String(r.alert));
+  const st2 = claudeOnly({ auto: false, away: true, awayMin: 30, net: true, netTh: 0.5 });
+  const r2 = simulate(st2, 'claude', 1e6, 6000, t => ({ net: t < 3000 ? 0.8 : 0 }));
+  assert.ok(r2.alert >= 4795 && r2.alert <= 4805, String(r2.alert));
+});
+
+test('videoOrCallCountsAsUsing', () => {
+  const st = claudeOnly({ auto: true, idleMin: 5, away: true, awayMin: 30 });
+  const r = simulate(st, 'claude', 1e6, 9000, t => ({ media: t < 7200, logs: [t < 60 ? toolAt(t) : doneAt(60)] }));
+  assert.ok(r.alert >= 7200 + 299, String(r.alert));
+});
+
+test('shortCpuDipDoesNotSleep', () => {
+  const st = claudeOnly({ auto: false, away: true, awayMin: 30 });
+  const r = simulate(st, 'claude', 1e6, 4500, t => ({ cpu: t >= 2400 && t < 2430 || t >= 3600 ? 10 : 90 }));
+  assert.ok(r.alert >= 3600 + 179 && r.alert <= 3600 + 185, String(r.alert));
+});
+
+test('deadlineSkippedIfStartedOrWokenAfterIt', () => {
+  const day = new Date(2026, 11, 24, 0, 0, 0).getTime() / 1000, over = { auto: false, deadline: true, deadlineMin: 120 };
+  assert.equal(simulate(claudeOnly(over), 'claude', day + 5 * 3600, 1200, () => ({})).alert, null);   // 05:00 에 켬
+  const st = claudeOnly(over);
+  simulate(st, 'claude', day + 3600, 60, () => ({}));                                                  // 01:00 에 켜져 있다가 잠듦
+  assert.equal(simulate(st, 'claude', day + 5 * 3600, 1200, () => ({})).alert, null);                  // 05:00 에 깨어남
+  assert.equal(simulate(claudeOnly(over), 'claude', day + 7000, 1200, () => ({})).why, 'deadline');    // 02:00 에 켜져 있었음
+});

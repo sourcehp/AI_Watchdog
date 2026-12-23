@@ -1,0 +1,21 @@
+name: Windows test
+
+on:
+  push:
+    branches: [main, 'claude/**']
+    paths: ['windows/**', '.github/workflows/windows-test.yml']
+  pull_request:
+    paths: ['windows/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: ./windows/test/logic.test.ps1

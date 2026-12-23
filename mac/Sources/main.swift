@@ -185,7 +185,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         guard ready else { return }
         let visible = panel.isVisible
         let procs = Probe.watched(watchNames).map { ["pid": $0.pid, "ppid": $0.ppid, "name": $0.name, "cpuSec": $0.cpuSec, "mem": $0.mem] as [String: Any] }
-        var s: [String: Any] = ["procs": procs, "userIdleSec": Probe.userIdleSeconds(), "vis": visible]
+        let userIdle = Probe.userIdleSeconds()
+        var s: [String: Any] = ["procs": procs, "userIdleSec": userIdle, "vis": visible]
+        // 손을 뗀 지 20초가 넘었을 때만 확인 (쓰는 중이면 볼 필요가 없음)
+        s["media"] = userIdle > 20 && power.othersKeepDisplayOn()
         s["cpuPct"] = Probe.cpuPercent() ?? NSNull()
         if visible || needNet { s["netBytes"] = Probe.networkBytes() }
         if visible {           // 사용량 막대는 창이 보일 때만 잼 (숨어 있을 땐 일을 덜 함)
