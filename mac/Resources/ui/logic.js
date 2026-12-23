@@ -29,7 +29,7 @@
     for (const e of entries || []) {
       if (!e || typeof e.t !== 'number' || logEnded(e)) continue;
       const age = now - e.t;
-      const limit = e.type === 'api-request' ? LOG_REQUEST : e.type === 'assistant' && e.tool ? LOG_TOOL : LOG_OTHER;
+      const limit = e.type === 'api-request' ? LOG_REQUEST : e.tool ? LOG_TOOL : LOG_OTHER;
       if (age <= LOG_FRESH || age <= limit) { count++; reasons.push(`${e.type}${e.sub ? '/' + e.sub : ''}${e.tool ? '+tool' : ''} ${Math.round(age)}s`); }
     }
     return { working: count > 0, count, reasons };
@@ -59,6 +59,7 @@
       forceUntil: NEVER, forceTotal: 3600,
       pending: null, autoRemain: -1, autoLimit: 600, userBusy: false,
       userIdleSec: 0, cpuPct: null, memTotal: 0, memUsed: 0,
+      idleUse: 0, lastMedia: NEVER, lastCpuBusy: NEVER, busyPct: 0, lastStep: null, deadlineSince: null,
       netRate: 0, prevNet: -1, prevNetT: 0, now: 0, lastNet: NEVER, netBusy: false,
       awayRemain: -1, awayLimit: 1800, awayBusy: '', quietNow: false,
       deadlineFired: null, deadlineWaiting: false, deadlineUser: false, lockedThisAway: false, holding: false,
@@ -80,6 +81,10 @@
     st.now = now;
     st.userIdleSec = s.userIdleSec ?? 0;
     st.cpuPct = s.cpuPct ?? null;
+    if (st.cpuPct != null && st.cpuPct >= AWAY_CPU) { st.lastCpuBusy = now; st.busyPct = st.cpuPct; }
+    // 영상 재생·화상회의처럼 다른 앱이 화면을 켜 두라고 한 동안은 손을 안 대도 쓰는 중으로 봄
+    if (s.media) st.lastMedia = now;
+    st.idleUse = Math.min(st.userIdleSec, now - st.lastMedia);
     if (s.memTotal != null) { st.memTotal = s.memTotal; st.memUsed = s.memUsed || 0; }
     if (s.netBytes != null) {
       if (st.prevNet >= 0 && now > st.prevNetT) st.netRate = Math.max(0, s.netBytes - st.prevNet) / (now - st.prevNetT);
@@ -205,8 +210,10 @@
   //  - 매일 끄기도 사람이 DEADLINE_USER 초 동안 손을 뗄 때까지 기다림
   const DEADLINE_USER = 120;
   const AWAY_CPU = 25;               // 자리 비움: Mac 이 다른 일로 바쁘면(CPU 25% 이상) 미룸
+  const AWAY_CPU_HOLD = 180;         // 렌더링 중 잠깐 내려가는 것은 끝난 게 아님 → 이만큼 계속 한가해야 함
+  const SLEPT = 120;                 // 측정이 이만큼 끊겼으면 Mac 이 잠들었던 것
   const DEADLINE_SPAN = 4 * 3600;    // 매일 끄기는 그 시각부터 4시간 안에만
-  const userTouchedSince = (st, t) => st.userIdleSec < Math.max(0, st.now - t) - 1.5;
+  const userTouchedSince = (st, t) => st.idleUse < Math.max(0, st.now - t) - 1.5;
 
   function localMinutes(now) { const d = new Date(now * 1000); return d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60; }
   function quietTime(S, now) {
@@ -229,6 +236,9 @@
   function step(st, now) {
     const S = st.settings, r = { hold: false, display: !!S.display, fire: null, alert: false, finished: null, lock: false, lockScreen: false, push: null };
     st.now = now;
+    // 매일 끄기는 그 시각에 켜져 있었을 때만 (나중에 켜거나 깨우면 다음 날부터)
+    if (st.deadlineSince == null || now - st.lastStep > SLEPT) st.deadlineSince = now;
+    st.lastStep = now;
     const idle = idleSeconds(st, now);
     const working = st.running && idle < S.graceSec;
 
@@ -256,6 +266,13 @@
       if (why === 'deadline') st.deadlineFired = null;
     }
 
+    // 예고 중에 AI 가 다시 일하면 취소. 매일 끄기는 "AI 를 기다림"이 켜져 있을 때만
+    if (st.pending && st.pending.why && working && (st.pending.why !== 'deadline' || S.deadlineWait)) {
+      r.cancelled = st.pending.why;
+      if (st.pending.why === 'deadline') st.deadlineFired = null;
+      st.pending = null;
+    }
+
     // 작업이 끝나면 자동 실행
     st.autoRemain = -1; st.userBusy = false; st.quietNow = false;
     if (st.running && idle < 10) st.armed = true;
@@ -263,7 +280,7 @@
       if (quietTime(S, now)) st.quietNow = true;
       else {
         let eff = idle - S.graceSec;
-        if (st.userIdleSec < eff) { eff = st.userIdleSec; st.userBusy = st.userIdleSec < 30; }
+        if (st.idleUse < eff) { eff = st.idleUse; st.userBusy = st.idleUse < 30; }
         if (S.net) {
           const netEff = now - st.lastNet - S.graceSec;
           if (netEff < eff) { eff = Math.max(0, netEff); st.netBusy = netEff < 0; }
@@ -283,12 +300,14 @@
     st.awayRemain = -1; st.awayBusy = '';
     if (S.away && !st.pending && !forceOn(st, now) && !working && st.autoRemain < 0 && !r.fire) {
       if (quietTime(S, now)) st.quietNow = true;
-      else if (st.cpuPct != null && st.cpuPct >= AWAY_CPU) st.awayBusy = 'cpu';
+      else if (now - st.lastCpuBusy < AWAY_CPU_HOLD) st.awayBusy = 'cpu';
       else if (net) st.awayBusy = 'net';
       else {
         st.awayLimit = S.awayMin * 60;
-        st.awayRemain = Math.max(0, st.awayLimit - st.userIdleSec);
-        if (st.userIdleSec >= st.awayLimit) {
+        // 사람이 손을 뗀 때와 AI·다운로드·잠시 깨워 두기가 끝난 때 중 가장 늦은 때부터 셈
+        const eff = Math.min(st.idleUse, idle, now - st.forceUntil, S.net ? now - st.lastNet : Infinity);
+        st.awayRemain = Math.max(0, st.awayLimit - eff);
+        if (eff >= st.awayLimit) {
           st.awayRemain = -1;
           startPending(st, kindOf(S.awayAction), 30, now, 'away'); r.alert = true;
         }
@@ -299,9 +318,9 @@
     st.deadlineWaiting = false; st.deadlineUser = false;
     if (S.deadline && !st.pending && !forceOn(st, now)) {
       const occ = deadlineOcc(S, now);
-      if (now - occ < DEADLINE_SPAN && st.deadlineFired !== occ) {
+      if (now - occ < DEADLINE_SPAN && st.deadlineFired !== occ && occ >= st.deadlineSince) {
         if (S.deadlineWait && working) st.deadlineWaiting = true;
-        else if (st.userIdleSec < DEADLINE_USER) { st.deadlineWaiting = true; st.deadlineUser = true; }
+        else if (st.idleUse < DEADLINE_USER) { st.deadlineWaiting = true; st.deadlineUser = true; }
         else {
           st.deadlineFired = occ;
           startPending(st, kindOf(S.deadlineAction), 60, now, 'deadline'); r.alert = true;

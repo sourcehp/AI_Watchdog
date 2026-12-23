@@ -353,6 +353,14 @@ public static double[] Memory() {
 [DllImport("user32.dll")]
 public static extern bool LockWorkStation();
 
+// 지금 누군가 화면을 켜 두라고 했는지 (영상 재생, 화상회의 등). 우리가 건 요청도 섞여 나오므로 부르는 쪽에서 걸러야 함
+[DllImport("powrprof.dll")]
+static extern uint CallNtPowerInformation(int level, IntPtr inBuf, uint inLen, out uint state, uint outLen);
+public static bool DisplayRequired() {
+    uint st;
+    return CallNtPowerInformation(16, IntPtr.Zero, 0, out st, 4) == 0 && (st & 2) != 0;   // SystemExecutionState, ES_DISPLAY_REQUIRED
+}
+
 public static uint IdleMillis() {
     LASTINPUTINFO i = new LASTINPUTINFO();
     i.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
@@ -380,8 +388,33 @@ namespace AIWatchdog {
 // 감시 대상 프로그램 하나의 측정값
 public class TargetInfo {
     public bool Running;
-    public double OwnCpu, DescCpu, ShellCpu, Mem;   // CPU 는 누적 초
-    public int[] DescIds = new int[0], OwnIds = new int[0];
+    public double Mem;
+    public int[] OwnIds = new int[0], DescIds = new int[0], ShellIds = new int[0];
+    public double[] OwnCpus = new double[0], DescCpus = new double[0], ShellCpus = new double[0];   // 프로세스마다 누적 초
+}
+
+// 프로세스마다 최근 10번의 CPU % 평균을 내고 가장 큰 값을 돌려줌 (맥판 logic.js 의 busiestOf 와 같음).
+// 전부 더하면 쉬는 프로세스 수십 개의 1~2%가 쌓여 늘 기준을 넘음.
+public class CpuBook {
+    const int Window = 10;
+    Dictionary<int, double> prev = new Dictionary<int, double>();
+    Dictionary<int, List<double>> hist = new Dictionary<int, List<double>>();
+    public double Step(int[] ids, double[] cpus, double dt, bool first) {
+        Dictionary<int, double> p2 = new Dictionary<int, double>();
+        Dictionary<int, List<double>> h2 = new Dictionary<int, List<double>>();
+        double best = 0;
+        for (int i = 0; i < ids.Length; i++) {
+            List<double> h; double before;
+            if (first || !hist.TryGetValue(ids[i], out h)) h = new List<double>();
+            if (!first && prev.TryGetValue(ids[i], out before)) h.Add(Math.Max(0.0, cpus[i] - before) * 100 / dt);
+            if (h.Count > Window) h.RemoveAt(0);
+            p2[ids[i]] = cpus[i]; h2[ids[i]] = h;
+            double sum = 0; foreach (double v in h) sum += v;
+            best = Math.Max(best, sum / Window);
+        }
+        prev = p2; hist = h2;
+        return best;
+    }
 }
 
 // 프로세스 목록: Toolhelp 스냅숏 한 번(이름·부모만, 가벼움)으로 훑고,
@@ -465,8 +498,9 @@ public static class Procs {
         foreach (KeyValuePair<int, string> kv in name) if (Array.IndexOf(own, kv.Value) >= 0) { queue.Add(kv.Key); seen.Add(kv.Key); }
         t.Running = queue.Count > 0;
         t.OwnIds = queue.ToArray();
-        foreach (int pid in queue) { double[] u = Usage(pid); t.OwnCpu += u[0]; t.Mem += u[1]; }
-        List<int> desc = new List<int>();
+        List<double> ownCpu = new List<double>(), descCpu = new List<double>(), shellCpu = new List<double>();
+        foreach (int pid in queue) { double[] u = Usage(pid); ownCpu.Add(u[0]); t.Mem += u[1]; }
+        List<int> desc = new List<int>(), shell = new List<int>();
         for (int i = 0; i < queue.Count; i++) {
             int p = queue[i];
             List<int> ch;
@@ -480,11 +514,12 @@ public static class Procs {
                 if (Array.IndexOf(own, n) >= 0 || Array.IndexOf(helpers, n) >= 0) continue;
                 desc.Add(c);
                 double[] u = Usage(c);
-                t.DescCpu += u[0]; t.Mem += u[1];
-                if (underShell.Contains(c)) t.ShellCpu += u[0];
+                descCpu.Add(u[0]); t.Mem += u[1];
+                if (underShell.Contains(c)) { shell.Add(c); shellCpu.Add(u[0]); }
             }
         }
-        t.DescIds = desc.ToArray();
+        t.DescIds = desc.ToArray(); t.ShellIds = shell.ToArray();
+        t.OwnCpus = ownCpu.ToArray(); t.DescCpus = descCpu.ToArray(); t.ShellCpus = shellCpu.ToArray();
         return t;
     }
 }
@@ -499,6 +534,7 @@ public static class AiLogs {
     static Dictionary<string, string[]> roots = new Dictionary<string, string[]>();
     static Dictionary<string, Dictionary<string, LogEntry>> entries = new Dictionary<string, Dictionary<string, LogEntry>>();
     static HashSet<string> dirty = new HashSet<string>();
+    static Dictionary<string, long> sizes = new Dictionary<string, long>();   // 본 적 있는 파일의 마지막 크기
     static List<FileSystemWatcher> watchers = new List<FileSystemWatcher>();
     const double Keep = 40 * 60;
 
@@ -517,7 +553,7 @@ public static class AiLogs {
         if (found.Count == 0) return;
         roots[key] = found.ToArray();
         entries[key] = new Dictionary<string, LogEntry>();
-        DateTime cutoff = DateTime.UtcNow.AddSeconds(-Keep);
+        DateTime cutoff = DateTime.UtcNow.AddDays(-1);
         foreach (string d in found) {
             try {
                 foreach (string f in Directory.EnumerateFiles(d, "*.jsonl", SearchOption.AllDirectories))
@@ -540,7 +576,11 @@ public static class AiLogs {
     public static LogEntry[] Snapshot(string key) {
         string[] todo;
         lock (gate) { todo = new string[dirty.Count]; dirty.CopyTo(todo); dirty.Clear(); }
-        foreach (string f in todo) {
+        // 프로그램이 파일을 연 채로 덧붙이면(Codex) 윈도우가 바뀌었다고 알려 주지 않을 수 있음 → 본 적 있는 파일은 크기도 확인
+        HashSet<string> read = new HashSet<string>(todo);
+        foreach (string f in new List<string>(sizes.Keys)) { long n = Size(f); if (n < 0) sizes.Remove(f); else if (n != sizes[f]) read.Add(f); }
+        foreach (string f in read) {
+            sizes[f] = Size(f);
             foreach (KeyValuePair<string, string[]> r in roots) {
                 foreach (string d in r.Value) {
                     if (f.StartsWith(d, StringComparison.OrdinalIgnoreCase)) {
@@ -556,6 +596,11 @@ public static class AiLogs {
         List<LogEntry> outList = new List<LogEntry>();
         foreach (LogEntry e in m.Values) if (now - e.T < Keep) outList.Add(e);
         return outList.ToArray();
+    }
+
+    static long Size(string path) {
+        // 폴더 목록의 크기는 늦게 바뀌므로 직접 열어서 봄
+        try { using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) return fs.Length; } catch { return -1; }
     }
 
     static LogEntry Read(string path) {
@@ -575,6 +620,8 @@ public static class AiLogs {
                     if (o == null || !o.ContainsKey("timestamp")) continue;
                     DateTime ts;
                     if (!DateTime.TryParse(Convert.ToString(o["timestamp"]), null, System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out ts)) continue;
+                    // Codex 의 토큰 집계 줄은 명령 실행 중에도, 턴이 끝난 뒤에도 끼어들어서 상태를 가림 → 그 앞줄을 봄
+                    object pl; if (o.TryGetValue("payload", out pl) && Str(pl as Dictionary<string, object>, "type") == "token_count") continue;
                     return Summary(o, (ts - new DateTime(1970, 1, 1)).TotalSeconds);
                 }
             }
@@ -588,7 +635,7 @@ public static class AiLogs {
         object mo, po; o.TryGetValue("message", out mo); o.TryGetValue("payload", out po);
         Dictionary<string, object> msg = mo as Dictionary<string, object>, payload = po as Dictionary<string, object>;
         string ptype = Str(payload, "type");
-        bool tool = ptype == "function_call" || ptype == "local_shell_call";
+        bool tool = ptype == "function_call" || ptype == "local_shell_call" || ptype == "custom_tool_call";
         object co; if (msg != null && msg.TryGetValue("content", out co) && co is object[])
             foreach (object c in (object[])co) { Dictionary<string, object> cd = c as Dictionary<string, object>; if (Str(cd, "type") == "tool_use") tool = true; }
         LogEntry e = new LogEntry();
@@ -1904,7 +1951,7 @@ $script:awayMin      = 30
 $script:awayAction   = 2          # 2=절전, 4=최대 절전, 3=종료
 $script:awayRemain   = -1.0
 $script:awayLimit    = 1800.0
-$script:awayBusy     = $false
+$script:awayBusy     = ''
 $script:forceUntil   = [datetime]::MinValue
 $script:forceTotal   = 3600.0
 $script:wasWorking   = $false
@@ -1914,7 +1961,7 @@ $script:todaySec     = 0.0
 $script:hibOk        = $true
 $script:popClosedAt  = [datetime]::MinValue
 $script:netRate      = 0.0
-$script:netTh        = 1.0          # MB/s
+$script:netTh        = 0.5          # MB/s
 $script:prevNetBytes = -1.0
 $script:prevNetTime  = Get-Date
 $script:lastNet      = [datetime]::MinValue
@@ -1923,7 +1970,12 @@ $script:quietNow     = $false
 $script:deadlineMin  = 120          # 02:00
 $script:deadlineAction = 3
 $script:deadlineFired  = [datetime]::MinValue
+$script:deadlineSince  = Get-Date       # 매일 끄기는 이때부터 온 시각만 (나중에 켜거나 깨우면 다음 날부터)
 $script:deadlineWaiting = $false
+$script:lastMedia    = [datetime]::MinValue
+$script:lastCpuBusy  = [datetime]::MinValue
+$script:busyPct      = 0.0
+$script:lastUse      = Get-Date
 $script:quietFrom    = 540          # 09:00
 $script:quietTo      = 1080         # 18:00
 $script:lockMin      = 5
@@ -1975,7 +2027,7 @@ $trayIcon.ContextMenuStrip = $menu
 
 # ---------------------------------------------------------------- 도우미
 function Format-Clock([double]$sec) {
-    $s = [int][math]::Floor([math]::Max(0, $sec))
+    $s = [int][math]::Floor([math]::Max(0.0, $sec))
     $h = [int][math]::Floor($s / 3600)
     $mm = [int][math]::Floor(($s % 3600) / 60)
     $r = $s % 60
@@ -1997,7 +2049,7 @@ function Get-ActPhrase([int]$a) {
     return ''
 }
 function Format-Duration([double]$sec) {
-    $total = [int][math]::Floor([math]::Max(0, $sec))
+    $total = [int][math]::Floor([math]::Max(0.0, $sec))
     if ($total -lt 60) { return ((T 'unit.sec') -f $total) }
     $hh = [int][math]::Floor($total / 3600)
     $mm = [int][math]::Floor(($total % 3600) / 60)
@@ -2291,7 +2343,7 @@ function Find-Target([string]$id) {
 function Get-TState([string]$id) {
     if (-not $script:tstate.ContainsKey($id)) {
         $script:tstate[$id] = @{
-            prevCpu = 0.0; prevDesc = 0.0; prevShell = 0.0; prevTime = (Get-Date); first = $true; logBased = $false; aiCount = 0
+            ownBook = (New-Object AIWatchdog.CpuBook); descBook = (New-Object AIWatchdog.CpuBook); prevTime = (Get-Date); first = $true; logBased = $false; aiCount = 0
             known = (New-Object 'System.Collections.Generic.HashSet[int]')
             lastAct = [datetime]::MinValue; lastLocal = [datetime]::MinValue
             pct = 0.0; gpu = 0.0; mem = 0.0; running = $false
@@ -2538,7 +2590,7 @@ function Save-Settings {
             $list += @{ id = $t.id; label = $t.label; names = $t.names; mode = $t.mode; enabled = [bool]$t.enabled; preset = [bool]$t.preset }
         }
         @{
-            version = 5
+            version = 6
             lang = $script:lang; theme = $script:themeMode
             targets = $list
             cpu = $script:cpuTh; grace = $script:graceSec; idle = $script:idleMin; action = $script:action
@@ -2598,6 +2650,7 @@ function Load-Settings {
             if (@('light', 'dark', 'system') -contains [string]$cfg.theme) { $script:themeMode = [string]$cfg.theme }
             if ($null -ne $cfg.net)      { $ui.SwNet.IsChecked     = [bool]$cfg.net }
             if ($null -ne $cfg.netTh)    { $script:netTh = [math]::Min(50, [math]::Max(0.5, [double]$cfg.netTh)) }
+            if ([int]$cfg.version -lt 6 -and $script:netTh -eq 1) { $script:netTh = 0.5 }   # 예전 기본값 1 MB/s 는 느린 다운로드를 놓침
             if ($null -ne $cfg.deadline) { $ui.SwDeadline.IsChecked = [bool]$cfg.deadline }
             if ($null -ne $cfg.deadlineMin) { $script:deadlineMin = ((([int]$cfg.deadlineMin) % 1440) + 1440) % 1440 }
             if ($null -ne $cfg.deadlineAction -and @(2, 3, 4) -contains [int]$cfg.deadlineAction) { $script:deadlineAction = [int]$cfg.deadlineAction }
@@ -2642,10 +2695,10 @@ function Load-Settings {
     foreach ($pr in $presets) {
         if ($saved.ContainsKey($pr.id)) {
             $t = $saved[$pr.id]
-            $t.label = Get-PresetLabel $pr.id; $t.names = $pr.names     # 기본 대상의 이름은 항상 최신으로
+            $t.label = Get-PresetLabel $pr.id; $t.names = $pr.names; $t.logs = $pr.logs     # 기본 대상의 이름·기록 종류는 항상 최신으로
             [void]$script:targets.Add($t)
         } else {
-            [void]$script:targets.Add(@{ id = $pr.id; label = (Get-PresetLabel $pr.id); names = $pr.names; mode = $pr.mode
+            [void]$script:targets.Add(@{ id = $pr.id; label = (Get-PresetLabel $pr.id); names = $pr.names; mode = $pr.mode; logs = $pr.logs
                                          enabled = ($fresh -and $pr.id -eq 'claude'); preset = $true })
         }
     }
@@ -2767,7 +2820,7 @@ function Set-Meter($loadText, $bar, $value) {
         $bar.RenderTransform.ScaleX = 0
         return
     }
-    $v = [math]::Max(0, [math]::Min(100, [double]$value))
+    $v = [math]::Max(0.0, [math]::Min(100, [double]$value))
     $loadText.Text = ('{0:0}%' -f $v)
     $bar.RenderTransform.ScaleX = $v / 100
     $bar.Background = $(if ($v -ge 90) { $C.Rose } else { $C.Bar })
@@ -2821,7 +2874,7 @@ function Update-Net {
     $total = Read-NetBytes
     if ($script:prevNetBytes -ge 0) {
         $dt = ($now - $script:prevNetTime).TotalSeconds
-        if ($dt -gt 0) { $script:netRate = [math]::Max(0, $total - $script:prevNetBytes) / $dt }
+        if ($dt -gt 0) { $script:netRate = [math]::Max(0.0, $total - $script:prevNetBytes) / $dt }
     }
     $script:prevNetBytes = $total
     $script:prevNetTime = $now
@@ -2884,7 +2937,7 @@ function Get-LogWorking($entries, [double]$nowUnix) {
     foreach ($e in @($entries)) {
         if ($null -eq $e -or (Test-LogEnded $e)) { continue }
         $age = $nowUnix - $e.T
-        $limit = $(if ($e.Type -eq 'api-request') { $LOG_REQUEST } elseif ($e.Type -eq 'assistant' -and $e.Tool) { $LOG_TOOL } else { $LOG_OTHER })
+        $limit = $(if ($e.Type -eq 'api-request') { $LOG_REQUEST } elseif ($e.Tool) { $LOG_TOOL } else { $LOG_OTHER })
         if ($age -le $LOG_FRESH -or $age -le $limit) { $count++ }
     }
     return $count
@@ -2900,7 +2953,9 @@ function Update-Signals {
     $infos = @{}
     $anyRunning = $false
     foreach ($t in $enabled) {
-        $info = [AIWatchdog.Procs]::Target([string[]]@(Split-Names $t.names), [string[]]$helperNames, [string[]]$shellNames)
+        # Claude Code 는 명령을 bash·PowerShell 로 실행하고, cmd 는 MCP 서버(cmd /c npx …)를 띄울 때 씀 → 명령으로 세지 않음
+        $shells = $(if ($t.logs -eq 'claude') { @($shellNames | Where-Object { $_ -ne 'cmd' }) } else { $shellNames })
+        $info = [AIWatchdog.Procs]::Target([string[]]@(Split-Names $t.names), [string[]]$helperNames, [string[]]$shells)
         $infos[$t.id] = $info
         if ($info.Running) { $anyRunning = $true }
     }
@@ -2934,22 +2989,23 @@ function Update-Signals {
 
         $dt = ($now - $st.prevTime).TotalSeconds
         if ($dt -le 0) { $dt = 1 }
-        $pct  = [math]::Max(0, $info.OwnCpu - $st.prevCpu) * 100 / $dt
-        $lpct = [math]::Max(0, $info.DescCpu - $st.prevDesc) * 100 / $dt
-        $spct = [math]::Max(0, $info.ShellCpu - $st.prevShell) * 100 / $dt
-        if ($first) { $pct = 0; $lpct = 0; $spct = 0; $gpu = 0 }
-        $st.prevCpu = $info.OwnCpu; $st.prevDesc = $info.DescCpu; $st.prevShell = $info.ShellCpu; $st.prevTime = $now
+        $st.logBased = ($t.logs -and $t.mode -ne 'alive' -and [AIWatchdog.AiLogs]::Has($t.logs))
+        $pct = $st.ownBook.Step($info.OwnIds, $info.OwnCpus, $dt, $first)
+        # 대화 기록이 있는 앱은 셸에서 실행한 명령만 셈
+        if ($st.logBased) { $lpct = $st.descBook.Step($info.ShellIds, $info.ShellCpus, $dt, $first) }
+        else { $lpct = $st.descBook.Step($info.DescIds, $info.DescCpus, $dt, $first) }
+        if ($first) { $gpu = 0 }
+        $st.prevTime = $now
         $st.first = (-not $st.running)      # 꺼져 있으면 다음에 켜질 때 기준을 새로 잡음
         $st.pct = $pct; $st.gpu = $gpu; $st.mem = $memBytes
 
         # 대화 기록이 있는 앱(Claude·Codex)은 기록으로만 "AI 작업"을 봄 — 창을 그리는 CPU, 대화를 열 때 켜지는
         # MCP 서버 같은 하위 프로세스는 세지 않음. 셸에서 실행한 명령이 CPU 를 쓰면(빌드 등) "명령 실행 중".
-        $st.logBased = ($t.logs -and $t.mode -ne 'alive' -and [AIWatchdog.AiLogs]::Has($t.logs))
         $st.aiCount = 0
         if ($st.running -and $st.logBased) {
             $st.aiCount = Get-LogWorking ([AIWatchdog.AiLogs]::Snapshot($t.logs)) $nowUnix
             if ($st.aiCount -gt 0) { $st.lastAct = $now }
-            if (-not $first -and $spct -ge 1.0) { $st.lastLocal = $now }
+            if (-not $first -and $lpct -ge 1.0) { $st.lastLocal = $now }
         } elseif ($st.running -and -not $first) {
             if ($t.mode -eq 'alive') { $st.lastAct = $now }
             if ($pct -ge $script:cpuTh) { $st.lastAct = $now }
@@ -3005,6 +3061,23 @@ function Update-AgentRows($enabled, [datetime]$now) {
     $script:activeLabels = $active
 }
 
+function Test-AiWorking { return ($script:running -and (Get-IdleSeconds) -lt $script:graceSec) }
+function Get-UseIdle {
+    # 사람이 PC 를 안 쓴 시간(초). 영상 재생·화상회의처럼 다른 앱이 화면을 켜 두라고 한 동안은 쓰는 중으로 봄
+    $u = [AIWatchdog.Native]::IdleMillis() / 1000.0
+    return [math]::Min($u, ((Get-Date) - $script:lastMedia).TotalSeconds)
+}
+function Update-Use {
+    $now = Get-Date
+    # 측정이 2분 넘게 끊겼으면 PC 가 잠들었던 것
+    if (($now - $script:lastUse).TotalSeconds -gt 120) { $script:deadlineSince = $now }
+    $script:lastUse = $now
+    if ($null -ne $script:cpuNow -and $script:cpuNow -ge 25) { $script:lastCpuBusy = $now; $script:busyPct = $script:cpuNow }
+    # 우리가 화면을 켜 두는 중이면 다른 앱의 요청인지 알 수 없어서 보지 않음
+    $ours = $script:holding -and $ui.SwDisplay.IsChecked -eq $true
+    if (-not $ours -and [AIWatchdog.Native]::IdleMillis() -gt 20000 -and [AIWatchdog.Native]::DisplayRequired()) { $script:lastMedia = $now }
+}
+
 function Update-Hold {
     $aiHold = ($ui.SwAwake.IsChecked -eq $true) -and $script:running -and ((Get-IdleSeconds) -lt $script:graceSec)
     $want = (Test-ForceAwake) -or $aiHold -or (Test-NetBusy)
@@ -3032,14 +3105,14 @@ function Update-Auto {
 
     $eff = $aiIdle - $script:graceSec
     # 키보드·마우스를 쓰는 중이면 항상 미룸 (끌 수 없음): AI 가 쉰 시간과 사람이 손을 뗀 시간 중 짧은 쪽으로 셈
-    $u = [AIWatchdog.Native]::IdleMillis() / 1000.0
+    $u = Get-UseIdle
     if ($u -lt $eff) { $eff = $u; $script:userBusy = ($u -lt 30) }
     if ($ui.SwNet.IsChecked -eq $true) {
         $netEff = (Get-NetIdleSeconds) - $script:graceSec
-        if ($netEff -lt $eff) { $eff = [math]::Max(0, $netEff); $script:netBusy = ($netEff -lt 0) }
+        if ($netEff -lt $eff) { $eff = [math]::Max(0.0, $netEff); $script:netBusy = ($netEff -lt 0) }
     }
     $script:autoLimit = $script:idleMin * 60.0
-    $script:autoRemain = [math]::Max(0, $script:autoLimit - $eff)
+    $script:autoRemain = [math]::Max(0.0, $script:autoLimit - $eff)
     if ($eff -ge $script:autoLimit) {
         $script:armed = $false
         $script:autoRemain = -1.0
@@ -3056,16 +3129,26 @@ function Update-Away {
     if ($script:autoRemain -ge 0) { return }                                      # 작업 종료 자동 실행이 세는 중
     if (Test-QuietTime) { $script:quietNow = $true; return }
     $script:awayLimit = $script:awayMin * 60.0
-    $userIdle = [AIWatchdog.Native]::IdleMillis() / 1000.0
-    if ($null -ne $script:cpuNow -and $script:cpuNow -ge 25) { $script:awayBusy = 'cpu'; return }
+    $now = Get-Date
+    # 렌더링 중 잠깐 내려가는 것은 끝난 게 아님 → 3분 동안 계속 한가해야 함
+    if (($now - $script:lastCpuBusy).TotalSeconds -lt 180) { $script:awayBusy = 'cpu'; return }
     if (Test-NetBusy) { $script:awayBusy = 'net'; return }
-    $script:awayRemain = [math]::Max(0, $script:awayLimit - $userIdle)
+    # 사람이 손을 뗀 때와 AI·다운로드·잠시 깨워 두기가 끝난 때 중 가장 늦은 때부터 셈
+    $userIdle = [math]::Min((Get-UseIdle), (Get-IdleSeconds))
+    $userIdle = [math]::Min($userIdle, ($now - $script:forceUntil).TotalSeconds)
+    if ($ui.SwNet.IsChecked -eq $true) { $userIdle = [math]::Min($userIdle, (Get-NetIdleSeconds)) }
+    $script:awayRemain = [math]::Max(0.0, $script:awayLimit - $userIdle)
     if ($userIdle -ge $script:awayLimit) {
         $script:awayRemain = -1.0
         Start-Pending $script:awayAction 30 'away'
     }
 }
 
+function Reset-Deadline {
+    # 켜거나 시각을 바꾸면 그다음에 오는 시각부터 (이미 지난 시각으로 바로 꺼지지 않게)
+    $script:deadlineFired = [datetime]::MinValue
+    $script:deadlineSince = Get-Date
+}
 function Get-DeadlineOcc {
     $now = Get-Date
     $todayAt = $now.Date.AddMinutes($script:deadlineMin)
@@ -3078,13 +3161,13 @@ function Update-Deadline {
     if ($ui.SwDeadline.IsChecked -ne $true -or $script:pending -ne 0 -or (Test-ForceAwake)) { return }
     $occ = Get-DeadlineOcc
     if (((Get-Date) - $occ).TotalHours -ge 4) { return }
-    if ($script:deadlineFired -eq $occ) { return }
+    if ($script:deadlineFired -eq $occ -or $occ -lt $script:deadlineSince) { return }
     if ($ui.SwDeadlineWait.IsChecked -eq $true -and $script:running -and (Get-IdleSeconds) -lt $script:graceSec) {
         $script:deadlineWaiting = $true
         return
     }
     # 사람이 쓰는 중이면 손을 뗀 지 2분이 될 때까지 기다림
-    if (([AIWatchdog.Native]::IdleMillis() / 1000.0) -lt 120) {
+    if ((Get-UseIdle) -lt 120) {
         $script:deadlineWaiting = $true
         $script:userBusy = $true
         return
@@ -3111,7 +3194,7 @@ function Get-TodaySec {
     $key = (Get-Date).ToString('yyyy-MM-dd')
     if ($key -ne $script:todayKey) { $script:todayKey = $key; $script:todaySec = 0.0 }
     $live = 0.0
-    if ($script:wasWorking) { $live = [math]::Max(0, ((Get-Date) - $script:workStart).TotalSeconds) }
+    if ($script:wasWorking) { $live = [math]::Max(0.0, ((Get-Date) - $script:workStart).TotalSeconds) }
     return ($script:todaySec + $live)
 }
 function Load-Today {
@@ -3142,7 +3225,7 @@ function Show-FinishNotice([double]$sec, [string]$programs) {
     } elseif ($ui.SwIdle.IsChecked -eq $true) {
         $body += ' ' + ((T 'notice.away') -f $script:awayMin, (Get-ActPhrase $script:awayAction))
     }
-    $trayIcon.ShowBalloonTip(6000, $head, $body, [System.Windows.Forms.ToolTipIcon]::Info)
+    if ($ui.SwNotify.IsChecked -eq $true) { $trayIcon.ShowBalloonTip(6000, $head, $body, [System.Windows.Forms.ToolTipIcon]::Info) }
     [void](Send-Push $head $body $false)
 }
 function Update-Session {
@@ -3157,7 +3240,7 @@ function Update-Session {
         if ($sec -ge 60) {
             $programs = (@($script:sessionLabels) -join ', ')
             Add-SessionLog $script:workStart $endAt $sec $programs
-            if ($ui.SwNotify.IsChecked -eq $true) { Show-FinishNotice $sec $programs }
+            Show-FinishNotice $sec $programs
         }
     }
     $script:wasWorking = $w
@@ -3225,8 +3308,9 @@ function Update-Pending {
     if ($script:pending -eq 0) { return }
     # 자동으로 시작한 예고 중에 키보드·마우스를 만지면 취소. 손을 떼면 처음부터 다시 셈
     if ($script:pendingWhy) {
-        $u = [AIWatchdog.Native]::IdleMillis() / 1000.0
-        if ($u -lt ((Get-Date) - $script:pendingStart).TotalSeconds - 1.5) {
+        # AI 가 다시 일해도 취소 (매일 끄기는 "AI 를 기다림"이 켜져 있을 때만)
+        $aiBack = (Test-AiWorking) -and ($script:pendingWhy -ne 'deadline' -or $ui.SwDeadlineWait.IsChecked -eq $true)
+        if ($aiBack -or (Get-UseIdle) -lt ((Get-Date) - $script:pendingStart).TotalSeconds - 1.5) {
             if ($script:pendingWhy -eq 'auto') { $script:armed = $true }
             if ($script:pendingWhy -eq 'deadline') { $script:deadlineFired = [datetime]::MinValue }
             Cancel-Pending
@@ -3355,7 +3439,7 @@ function Render {
         if ($script:quietNow) {
             $d = (T 'rest.quiet') -f (Format-HM $script:quietFrom), (Format-HM $script:quietTo)
         } elseif ($script:awayBusy -eq 'cpu') {
-            $d = (T 'rest.busy') -f $script:cpuNow
+            $d = (T 'rest.busy') -f $script:busyPct
         } elseif ($ui.SwAuto.IsChecked -eq $true) {
             $d = T "rest.auto.$($script:action)"
         } elseif ($ui.SwIdle.IsChecked -eq $true) {
@@ -3465,8 +3549,8 @@ $ui.RbDlHib.Add_Checked({ $script:deadlineAction = 4; Mark-Changed; Show-Hiberna
 $ui.RbDlShut.Add_Checked({ $script:deadlineAction = 3; Mark-Changed })
 $ui.NetThMinus.Add_Click({ $script:netTh = [math]::Max(0.5, $script:netTh - 0.5); Mark-Changed })
 $ui.NetThPlus.Add_Click({ $script:netTh = [math]::Min(50, $script:netTh + 0.5); Mark-Changed })
-$ui.DeadlineMinus.Add_Click({ $script:deadlineMin = ($script:deadlineMin + 1410) % 1440; $script:deadlineFired = [datetime]::MinValue; Mark-Changed })
-$ui.DeadlinePlus.Add_Click({ $script:deadlineMin = ($script:deadlineMin + 30) % 1440; $script:deadlineFired = [datetime]::MinValue; Mark-Changed })
+$ui.DeadlineMinus.Add_Click({ $script:deadlineMin = ($script:deadlineMin + 1410) % 1440; Reset-Deadline; Mark-Changed })
+$ui.DeadlinePlus.Add_Click({ $script:deadlineMin = ($script:deadlineMin + 30) % 1440; Reset-Deadline; Mark-Changed })
 $ui.QuietFromMinus.Add_Click({ $script:quietFrom = ($script:quietFrom + 1410) % 1440; Mark-Changed })
 $ui.QuietFromPlus.Add_Click({ $script:quietFrom = ($script:quietFrom + 30) % 1440; Mark-Changed })
 $ui.QuietToMinus.Add_Click({ $script:quietTo = ($script:quietTo + 1410) % 1440; Mark-Changed })
@@ -3509,6 +3593,7 @@ foreach ($swc in @($ui.SwAuto, $ui.SwAwake, $ui.SwDisplay, $ui.SwUser, $ui.SwGpu
     $swc.Add_Checked({ Mark-Changed })
     $swc.Add_Unchecked({ Mark-Changed })
 }
+$ui.SwDeadline.Add_Checked({ if (-not $script:loading) { Reset-Deadline } })
 $ui.SwStartup.Add_Checked({ if (-not $script:loading) { Set-Startup $true } })
 $ui.SwStartup.Add_Unchecked({ if (-not $script:loading) { Set-Startup $false } })
 
@@ -3593,6 +3678,7 @@ $timer.Add_Tick({
         }
         if ($ui.SwNet.IsChecked -eq $true -or $window.IsVisible) { Update-Net }
         Update-Meters
+        Update-Use
         Update-Session
         Update-Auto
         Update-Away

@@ -16,10 +16,10 @@ const PRESETS = [
   { id: 'lmstudio', label: 'LM Studio', names: 'lm studio', mode: 'cpu' },
   { id: 'python', label: 'Python', names: 'python3, python', mode: 'alive' },
 ];
-const DEFAULTS = { version: 1, lang: null, theme: 'system', cpuTh: 5, graceSec: 120, idleMin: 10, action: 2,
+const DEFAULTS = { version: 2, lang: null, theme: 'system', cpuTh: 5, graceSec: 120, idleMin: 10, action: 2,
   auto: false, awake: true, display: false, notify: true, meters: true, startup: false,
   // 윈도우와 같은 규칙 (이름·기본값도 윈도우 설정 파일과 같음)
-  net: true, netTh: 1, away: true, awayMin: 30, awayAction: 2,
+  net: true, netTh: 0.5, away: true, awayMin: 30, awayAction: 2,
   deadline: false, deadlineMin: 120, deadlineAction: 3, deadlineWait: true,
   quiet: false, quietFrom: 540, quietTo: 1080, lock: false, lockMin: 5, lockScreen: true,
   push: false, pushProvider: 'telegram', pushTopic: '', pushServer: 'https://ntfy.sh', tgChat: '' };
@@ -82,6 +82,8 @@ function buildSettings(saved) {
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || lo));
   s.cpuTh = clamp(s.cpuTh, 0.5, 50); s.graceSec = clamp(s.graceSec, 30, 1800); s.idleMin = clamp(s.idleMin, 1, 240);
   if (![1, 2, 3].includes(s.action)) s.action = 2;
+  if (saved && (saved.version || 1) < 2 && s.netTh === 1) s.netTh = 0.5;   // 예전 기본값 1 MB/s 는 느린 다운로드를 놓침
+  s.version = 2;
   s.netTh = clamp(s.netTh, 0.5, 50); s.awayMin = clamp(s.awayMin, 5, 240); s.lockMin = clamp(s.lockMin, 1, 60);
   if (![2, 3].includes(s.awayAction)) s.awayAction = 2;
   if (![2, 3].includes(s.deadlineAction)) s.deadlineAction = s.deadlineAction === 4 ? 2 : 3;
@@ -115,6 +117,8 @@ function save() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => native({ cmd: 'save', settings: S }), 400);
 }
+// 매일 끄기를 켜거나 시각을 바꾸면 그다음에 오는 시각부터 (이미 지난 시각으로 바로 꺼지지 않게)
+function deadlineChanged() { st.deadlineFired = null; st.deadlineSince = clock(); }
 function changed() { save(); sync(); render(); sendWatch(); pace(); }
 // Swift 에 감시할 이름을 알려 줌 → Swift 는 그 프로그램과 하위 프로세스만 보냄 (매번 전체 목록을 넘기지 않음)
 let watchSent = '';
@@ -379,7 +383,7 @@ function render() {
       state = 'Moon'; ring(0, 'moon');
       hero(T('hero.idle'), 30, '', T('hero.resting'),
         st.quietNow ? F('rest.quiet', fmtHM(S.quietFrom), fmtHM(S.quietTo))
-        : st.awayBusy === 'cpu' ? F('rest.busy', st.cpuPct || 0)
+        : st.awayBusy === 'cpu' ? F('rest.busy', st.busyPct)
         : S.auto ? T('rest.auto.' + S.action)
         : S.away ? F('notice.away', S.awayMin, actPhrase(S.awayAction)) : T('rest.windows'));
   }
@@ -455,7 +459,7 @@ function advance(now) {
     lastHold = r.hold; st._disp = S.display;
     native({ cmd: 'hold', on: r.hold, display: !!S.display });
   }
-  if (r.cancelled) native({ cmd: 'show', alert: false });           // 키보드·마우스를 만져서 예고가 저절로 취소됨
+  if (r.cancelled) native({ cmd: 'show', alert: false });           // 사람이 쓰거나 AI 가 다시 일해서 예고가 저절로 취소됨
   if (r.alert) { visible = true; showView('main'); render(); native({ cmd: 'show', alert: true }); }
   if (r.push) sendPush('AI Watchdog', F('push.pending', T('push.reason.' + r.push.reason), r.push.sec, actPhrase(KIND_N[r.push.kind])));
   if (r.fire) native({ cmd: 'act', kind: r.fire });
@@ -471,12 +475,11 @@ function sendPush(title, body, test) {
 function finished(f) {
   native({ cmd: 'log', start: f.start, end: f.end, sec: Math.round(f.sec), programs: f.programs });
   if (dateKey(new Date(f.start * 1000)) === todayKey) todaySec += f.sec;
-  if (!S.notify) return;
   const head = f.programs ? F('notice.done', subject(f.programs)) : T('hero.done');
   let body = F('notice.worked', fmtDur(f.sec));
   if (S.auto) body += ' ' + F('notice.auto', S.idleMin, actPhrase(S.action));
   else if (S.away) body += ' ' + F('notice.away', S.awayMin, actPhrase(S.awayAction));
-  native({ cmd: 'notify', title: head, body });
+  if (S.notify) native({ cmd: 'notify', title: head, body });
   sendPush(head, body);
 }
 
@@ -504,14 +507,15 @@ function wire() {
   $('#btnEndWake').onclick = () => setForce(0);
   $('#btnCancel').onclick = cancel;
   $$('.tile').forEach(b => b.onclick = () => { S.action = +b.dataset.action; changed(); });
-  $$('[data-step]').forEach(b => b.onclick = () => { const k = b.dataset.step; S[k] = STEP[k](S[k], +b.dataset.dir); changed(); });
+  $$('[data-step]').forEach(b => b.onclick = () => { const k = b.dataset.step; S[k] = STEP[k](S[k], +b.dataset.dir); if (k === 'deadlineMin') deadlineChanged(); changed(); });
   $$('input[data-k]').forEach(i => i.onchange = () => {
     S[i.dataset.k] = i.checked;
+    if (i.dataset.k === 'deadline') deadlineChanged();
     if (i.dataset.k === 'startup') native({ cmd: 'startup', on: i.checked });
     changed();
   });
   $$('#themeSeg button').forEach(b => b.onclick = () => { S.theme = b.dataset.theme; applyTheme(); changed(); });
-  $$('[data-chip]').forEach(b => b.onclick = () => { const k = b.dataset.chip; S[k] = !S[k]; if (k === 'deadline') st.deadlineFired = null; changed(); });
+  $$('[data-chip]').forEach(b => b.onclick = () => { const k = b.dataset.chip; S[k] = !S[k]; if (k === 'deadline') deadlineChanged(); changed(); });
   $$('[data-seg]').forEach(g => g.querySelectorAll('button').forEach(b => b.onclick = () => {
     const k = g.dataset.seg; S[k] = k === 'pushProvider' ? b.dataset.v : +b.dataset.v; changed();
   }));

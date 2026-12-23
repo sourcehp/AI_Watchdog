@@ -1,5 +1,6 @@
 // 깨워 두기(caffeinate), 화면 끄기·절전·종료, 로그인 항목, 알림
 import AppKit
+import IOKit.pwr_mgt
 import ServiceManagement
 import UserNotifications
 
@@ -21,6 +22,22 @@ final class Power {
     func release() {
         if let p = caffeinate, p.isRunning { p.terminate() }
         caffeinate = nil
+    }
+
+    /// 다른 앱이 화면을 켜 두라고 했는지 (영상 재생, 화상회의 등). 우리가 띄운 caffeinate 는 뺌
+    func othersKeepDisplayOn() -> Bool {
+        var raw: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
+              let all = raw?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return false }
+        let mine: Set<Int32> = [getpid(), caffeinate?.processIdentifier ?? 0]
+        for (pid, list) in all where !mine.contains(pid.int32Value) {
+            for a in list {
+                let type = a[kIOPMAssertionTypeKey] as? String ?? ""
+                let on = (a[kIOPMAssertionLevelKey] as? NSNumber)?.intValue ?? 0
+                if on != 0, type == "PreventUserIdleDisplaySleep" || type == "NoDisplaySleepAssertion" { return true }
+            }
+        }
+        return false
     }
 
     func screenOff() {

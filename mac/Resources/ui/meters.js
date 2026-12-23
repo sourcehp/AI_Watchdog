@@ -9,11 +9,13 @@
     'claude-fable-5-2': P(8, 40, 10, 16, 0.2), 'claude-mythos-5-2': P(8, 40, 10, 16, 0.2),
     'claude-fable-5-1': P(10, 50, 12.5, 20, 0.25), 'claude-mythos-5-1': P(10, 50, 12.5, 20, 0.25),
     'claude-fable-5': P(10, 50, 12.5, 20, 1), 'claude-mythos-5': P(10, 50, 12.5, 20, 1),
+    'claude-opus-5-6': P(4, 20, 5, 8, 0.2),
     'claude-opus-5-5': P(4, 20, 5, 8, 0.2),
     'claude-opus-5': P(5, 25, 6.25, 10, 0.5),
     'claude-opus-4-8': P(5, 25, 6.25, 10, 0.5), 'claude-opus-4-7': P(5, 25, 6.25, 10, 0.5),
     'claude-opus-4-6': P(5, 25, 6.25, 10, 0.5), 'claude-opus-4-5': P(5, 25, 6.25, 10, 0.5),
     'claude-opus-4': P(15, 75, 18.75, 30, 1.5),
+    'claude-sonnet-5-6': P(2, 10, 2.5, 4, 0.1),
     'claude-sonnet-5-5': P(2, 10, 2.5, 4, 0.1),
     'claude-sonnet-5': P(2, 10, 2.5, 4, 0.2),
     'claude-sonnet-4': P(3, 15, 3.75, 6, 0.3),
@@ -21,7 +23,7 @@
     'claude-haiku-4-5': P(1, 5, 1.25, 2, 0.1),
   };
   const KEYS = Object.keys(PRICES).sort((a, b) => b.length - a.length);
-  const FAMILY = [['opus', 'claude-opus-5-5'], ['sonnet', 'claude-sonnet-5-5'], ['haiku', 'claude-haiku-5-5'],
+  const FAMILY = [['opus', 'claude-opus-5-6'], ['sonnet', 'claude-sonnet-5-6'], ['haiku', 'claude-haiku-5-5'],
     ['fable', 'claude-fable-5-2'], ['mythos', 'claude-mythos-5-2']];
 
   function price(model) {

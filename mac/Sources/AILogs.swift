@@ -105,6 +105,8 @@ final class AILogs {
             guard let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
                   let ts = o["timestamp"] as? String,
                   let d = Self.iso.date(from: ts) ?? Self.isoPlain.date(from: ts) else { continue }
+            // Codex 의 토큰 집계 줄은 명령 실행 중에도, 턴이 끝난 뒤에도 끼어들어서 상태를 가림 → 그 앞줄을 봄
+            if (o["payload"] as? [String: Any])?["type"] as? String == "token_count" { continue }
             entries[key]?[path] = Self.summary(o, t: d.timeIntervalSince1970)
             return
         }
@@ -115,7 +117,7 @@ final class AILogs {
         let payload = o["payload"] as? [String: Any]                          // Codex
         let content = msg?["content"] as? [[String: Any]] ?? []
         let ptype = payload?["type"] as? String
-        let tool = content.contains { ($0["type"] as? String) == "tool_use" } || ptype == "function_call" || ptype == "local_shell_call"
+        let tool = content.contains { ($0["type"] as? String) == "tool_use" } || ["function_call", "local_shell_call", "custom_tool_call"].contains(ptype ?? "")
         var e: [String: Any] = ["t": t, "type": o["type"] as? String ?? "", "tool": tool]
         if let sub = (o["subtype"] as? String) ?? ptype ?? (o["operation"] as? String) { e["sub"] = sub }
         if let stop = msg?["stop_reason"] as? String { e["stop"] = stop }
